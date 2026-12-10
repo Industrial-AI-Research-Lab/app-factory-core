@@ -1,0 +1,33 @@
+{
+  "project_id": 4,
+  "facade_url": "https://facade.example.invalid/api",
+  "computing_url": "https://compute.example.invalid/api",
+  "kube_url": "https://controller.example.invalid/api",
+  "attachment_read_prefixes": [
+    "https://objects.example.invalid/AppFactory/oil/attachments/",
+    "https://objects.example.invalid/AppFactory/presigned_tool/oil/"
+  ],
+  "attachment_write_prefix": "https://objects.example.invalid/AppFactory/presigned_tool/oil/",
+  "models": {
+    "baseline": {
+      "dataset_id": 7,
+      "member": "weights.bin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "calculations": {
+    "well-pressure": {
+      "image": "engineering/well-pressure:v1",
+      "registry": "DEFAULT",
+      "timeout": 600
+    }
+  },
+  "services": {
+    "well-tools": {
+      "id": 4,
+      "image": "registry.example.invalid/well-tools:v1",
+      "service_port": 80,
+      "service_target_port": 8080
+    }
+  }
+}

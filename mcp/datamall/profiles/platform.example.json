@@ -1,0 +1,33 @@
+{
+  "project_id": 2,
+  "facade_url": "https://facade.example.invalid/api",
+  "computing_url": "https://compute.example.invalid/api",
+  "kube_url": "https://controller.example.invalid/api",
+  "attachment_read_prefixes": [
+    "https://objects.example.invalid/AppFactory/platform/attachments/",
+    "https://objects.example.invalid/AppFactory/presigned_tool/platform/"
+  ],
+  "attachment_write_prefix": "https://objects.example.invalid/AppFactory/presigned_tool/platform/",
+  "models": {
+    "baseline": {
+      "dataset_id": 7,
+      "member": "weights.bin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "calculations": {
+    "table-summary": {
+      "image": "engineering/table-summary:v1",
+      "registry": "DEFAULT",
+      "timeout": 600
+    }
+  },
+  "services": {
+    "table-tools": {
+      "id": 4,
+      "image": "registry.example.invalid/table-tools:v1",
+      "service_port": 80,
+      "service_target_port": 8080
+    }
+  }
+}

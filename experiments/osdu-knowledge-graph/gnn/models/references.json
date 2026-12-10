@@ -1,0 +1,32 @@
+{
+  "references": [
+    {
+      "model_id": "volve-gnn-568",
+      "model_version": "1.0.0",
+      "subgraph_sha256": "e4ddd259de53fad122a3cbfcc44cb40cd6bfd6212e5cf09b39714bb9f7bf5827",
+      "tolerance": 1e-10,
+      "vector": [
+        0.5000000000007089,
+        0.5067948200618809,
+        0.6050402263823224
+      ],
+      "volve_commit": "752429501511f05176faab2e916a90c1f8e88a50",
+      "weights_sha256": "7086baa44e8cfa6a7ce6394166a48c47204e25619131843305d31eb6c88d9918",
+      "wellbore_id": "osdu:master-data--Wellbore:NPD-2105"
+    },
+    {
+      "model_id": "volve-gnn-569",
+      "model_version": "1.0.0",
+      "subgraph_sha256": "e4ddd259de53fad122a3cbfcc44cb40cd6bfd6212e5cf09b39714bb9f7bf5827",
+      "tolerance": 1e-10,
+      "vector": [
+        0.49999999999995887,
+        0.5132114125053778,
+        0.613850431941901
+      ],
+      "volve_commit": "752429501511f05176faab2e916a90c1f8e88a50",
+      "weights_sha256": "a9c650f35048373e80fd3f76c440779e1b92cafd5b45b29a1fe448f659ce93da",
+      "wellbore_id": "osdu:master-data--Wellbore:NPD-2105"
+    }
+  ]
+}

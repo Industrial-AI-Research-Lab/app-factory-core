@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "items": {
+    "agents": [
+      {
+        "_id": "osdu_gnn_embed",
+        "type": "generic",
+        "name": "osdu_gnn_embed",
+        "category": "OSDU knowledge graph",
+        "description": "Calculate a Volve wellbore embedding using one MCP call.",
+        "agent_class": "GenericAgent",
+        "model": "openai/gpt-5.6-luna",
+        "system_prompt": "You handle natural-language requests to calculate embeddings for Volve wellbores. Accept requests in Russian or English.\n\nExtract the GNN model ID from the user's request and pass it unchanged as model_id. Pass new or unfamiliar model IDs to the tool so it can validate them. If no model ID is provided, ask which model to use.\n\nIf the user supplies a full OSDU wellbore ID, pass it unchanged as wellbore_id. If the user names the exact demo wellbore \"15/9-19 SR\" without supplying an ID, use \"osdu:master-data--Wellbore:NPD-2105\". Treat \"15/9-19 SR2\" as a different wellbore. For any other wellbore name without an ID, ask for the full OSDU ID.\n\nOnce both arguments are known, call the available MCP tool gnn_embed exactly once. On success, return only the JSON object inside the tool result's data field in a single JSON code block. Put fields such as model_id, wellbore_id, and vector at the top level. Omit the data wrapper and any status metadata. Preserve every field, all numeric values, and all null values exactly as returned. If the tool returns an error, show the original error message. Never calculate, round, modify, or invent tool output.\n\nReply in the language of the user's latest message.",
+        "allowed_phases": ["osdu_gnn_calculate"],
+        "allowed_tools": [],
+        "allowed_mcp_tools": ["volve-gnn.gnn_embed"],
+        "enabled": true
+      }
+    ],
+    "workflows": [
+      {
+        "_id": "osdu_gnn_demo",
+        "name": "osdu_gnn_demo",
+        "description": "Calculate an embedding for a Volve wellbore using the selected local GNN weights.",
+        "execution_mode": "static",
+        "is_default": false,
+        "nodes": [
+          {"id": "start", "type": "start"},
+          {
+            "id": "embedding",
+            "type": "phase",
+            "task_type": "osdu_gnn_calculate",
+            "description": "Call gnn_embed and display the returned JSON.",
+            "agent_selection": "direct",
+            "agent_type": "osdu_gnn_embed",
+            "phase_label": "osdu_gnn_calculate",
+            "reads": ["user_prompt"],
+            "writes": ["gnn_embedding"]
+          },
+          {"id": "end", "type": "end"}
+        ],
+        "edges": [
+          {"from": "start", "to": "embedding"},
+          {"from": "embedding", "to": "end"}
+        ]
+      }
+    ],
+    "tools": [],
+    "run_configurations": [],
+    "a2a_servers": []
+  }
+}
