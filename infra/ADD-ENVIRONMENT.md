@@ -110,8 +110,14 @@ Wildcard-cert для `*.${APPS_SUBDOMAIN}` будет выпущен через 
 - `SSH_HOST`, `SSH_KEY` (ключ переиспользуется из dev/prod)
 - `REGISTRY_HOST`, `REGISTRY_USERNAME`, `REGISTRY_PASSWORD`
 - `MONGODB_URI`, `MONGODB_DATABASE`
+- `OPENSANDBOX_API_KEY` — непустой ключ без пробелов для сервера OpenSandbox
 - `WEB_HOST`, `API_HOST`
 - `PORKBUN_API_KEY`, `PORKBUN_SECRET_KEY`, `LETSENCRYPT_EMAIL`, `ROOT_DOMAIN=example.com`
+
+В **Environment Variables** задайте `SANDBOX_ENABLED` явно как `true` или `false`.
+Workflow отклоняет отсутствующее, пустое и невалидное значение до записи
+`backend-secrets`. Включатель передаётся в этот Secret, который Helm подключает
+к backend через `envFrom`; `false` сохраняется вместо значения образа по умолчанию.
 
 ### 4. Workflow dispatch input
 
@@ -180,6 +186,7 @@ Wildcard-cert для `*.${APPS_SUBDOMAIN}` будет выпущен через 
 | `REGISTRY_PASSWORD` | `openssl rand -hex 16` (скрипт установки ниже создаст и положит в `/root/env-credentials/generated.txt`) |
 | `MONGODB_URI` | `mongodb://synaps:<новый пароль>@mongodb.mongodb.svc.cluster.local:27017/synaps?authSource=admin` |
 | `JWT_SECRET_KEY` | `openssl rand -hex 32` |
+| `OPENSANDBOX_API_KEY` | `openssl rand -hex 32` |
 | `AppFactory_ROOT_PASSWORD` | `openssl rand -base64 24` |
 | `DEPLOY_ADMIN_KEY` | `openssl rand -hex 32` |
 
@@ -256,16 +263,15 @@ chmod 600 "$CREDS_FILE"
 
 # --- 0. Kernel: поднять inotify-лимиты ------------------------------
 # Дефолт Ubuntu (max_user_instances=128) быстро выедается связкой
-# k3s-server + containerd-shim + dind/dagger (все работают от uid=0
-# на хостовом ядре и делят один бакет). Когда бакет упёрт, dagger-engine
-# в dind падает в крэш-луп с "failed to create inotify fd", а бэкенд
-# возвращает 500 на POST /api/projects. Подробнее — INOTIFY-LIMITS.md.
+# k3s-server + containerd-shim + dind (все работают от uid=0
+# на хостовом ядре и делят один бакет). Когда бакет упёрт, контейнеры
+# в dind могут падать в крэш-луп с "failed to create inotify fd". Подробнее — INOTIFY-LIMITS.md.
 sysctl -w fs.inotify.max_user_instances=1024
 sysctl -w fs.inotify.max_user_watches=524288
 tee /etc/sysctl.d/99-k8s-inotify.conf > /dev/null <<'EOF'
 # Raised to accommodate many containers sharing uid=0 on the host kernel.
-# Default 128 is quickly exhausted by k3s + containerd-shim + dind/dagger,
-# causing dagger-engine crash-loops ("failed to create inotify fd").
+# Default 128 is quickly exhausted by k3s + containerd-shim + dind,
+# causing container crash-loops ("failed to create inotify fd").
 fs.inotify.max_user_instances=1024
 fs.inotify.max_user_watches=524288
 EOF
@@ -384,14 +390,23 @@ spec:
 YAMLEOF
 
 # --- 6. Docker Registry (in-cluster, PVC, TLS от cert-manager) ------
-kubectl -n registry create secret generic registry-htpasswd \
-  --from-literal=HTPASSWD="${REGISTRY_HTPASSWD}" \
+kubectl -n registry create secret generic registry-auth \
+  --from-literal=htpasswd="${REGISTRY_HTPASSWD}" \
   --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n registry create secret generic registry-http \
-  --from-literal=HTTP_SECRET="${REGISTRY_HTTP_SECRET}" \
+kubectl -n registry create secret generic registry-http-secret \
+  --from-literal=secret="${REGISTRY_HTTP_SECRET}" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-# Deployment + Service + Ingress(tls: registry-tls) + Certificate → см. infra/k8s/registry/
+# PVC + Deployment + Service + Ingress(tls: registry-tls) + Certificate — infra/k8s/registry/registry.yaml.
+# Репозиторий private, поэтому файл кладётся на сервер заранее, как deploy-alloy.sh в шаге 8:
+#   scp infra/k8s/registry/registry.yaml root@<этот-сервер>:/tmp/registry.yaml
+# На production реестр устроен иначе (namespace AppFactory, имя docker-registry) — infra/k8s/registry/production.yaml.
+if [ -f /tmp/registry.yaml ]; then
+  REGISTRY_HOST="${REGISTRY_HOST}" envsubst '${REGISTRY_HOST}' < /tmp/registry.yaml | kubectl apply -f -
+else
+  echo "!! Registry НЕ развёрнут: скопируйте infra/k8s/registry/registry.yaml в /tmp/ и запустите:"
+  echo "   REGISTRY_HOST=${REGISTRY_HOST} envsubst '\${REGISTRY_HOST}' < /tmp/registry.yaml | kubectl apply -f -"
+fi
 
 # --- 7. CI user (для appleboy/ssh-action) ---------------------------
 useradd -m -s /bin/bash ci || true
@@ -485,11 +500,11 @@ echo "Скопируйте REGISTRY_PASS и MONGODB_URI в GitHub Environment '$
 
 ---
 
-## Шаг 3: Helm values (опционально, per-env override)
+## Шаг 3: Helm values (per-env override не реализован)
 
-Если нужны env-specific значения (реплики, ресурсы, extra env), создать `infra/helm/AppFactory/values-${ENV_NAME}.yaml`. Workflow автоматически подхватывает файл, если он есть (добавить одну строку в `helm upgrade`):
+Workflow `docker-build.yml` (шаг `helm upgrade AppFactory /home/ci/AppFactory-chart`) передаёт все значения через `--set` и не читает `-f values-<env>.yaml`: файл `infra/helm/AppFactory/values-${ENV_NAME}.yaml`, положенный в чарт, ничего не изменит. Если env-specific значения (реплики, ресурсы, extra env) понадобятся, в этот шаг workflow нужно добавить, например:
 
-```yaml
+```bash
 VALUES_FILE=""
 if [ -f "/home/ci/AppFactory-chart/values-${TARGET_ENV}.yaml" ]; then
   VALUES_FILE="-f /home/ci/AppFactory-chart/values-${TARGET_ENV}.yaml"
@@ -497,7 +512,12 @@ fi
 helm upgrade AppFactory /home/ci/AppFactory-chart ${VALUES_FILE} ...
 ```
 
-Для большинства окружений дефолтного `values.yaml` достаточно — все host'ы и домены приходят через `--set` из секретов.
+Без такой правки host'ы и домены приходят только через `--set` из секретов GitHub Environment.
+
+### Скрипты `infra/monitoring/`
+
+- `fix-inotify.sh` — тот же фикс inotify, что шаг 0 выше, но в файл `/etc/sysctl.d/99-inotify.conf`; см. [INOTIFY-LIMITS.md](INOTIFY-LIMITS.md).
+- `deploy-monitoring.sh` — ставит экспортёры, которые скрейпит Alloy на production: отдельные Helm-релизы `ksm` (kube-state-metrics) и `node-exporter` в namespace `monitoring` с `fullnameOverride` на имена `kube-prometheus-…`. Собственного Prometheus в кластере нет: метрики идут через Alloy в общий Prometheus logging-хоста (шаг 8). Без `ENVIRONMENT=production` скрипт отказывается работать, поэтому новому окружению он не нужен; `DRY_RUN=true` только рендерит манифесты. Подробнее — [infrastructure.md](../handbook/operations/infrastructure.md#metrics-and-logs-pipeline).
 
 ---
 
@@ -553,26 +573,16 @@ error: error loading config file "/etc/rancher/k3s/k3s.yaml": permission denied
 echo 'KUBECONFIG=/home/ci/.kube/config' | sudo tee -a /etc/environment
 ```
 
-### 3. `dagger-engine` в dind падает в крэш-луп, `POST /api/projects` → 500
+### 3. Контейнер в dind падает в крэш-луп
 
-**Симптом:** в логах backend-pod'а:
-```
-ERROR sandbox.mcp_client_sdk | Failed to connect to container-use: Connection closed
-ExceptionGroup: unhandled errors in a TaskGroup
-```
-В логах dind-сайдкара того же pod'а повторяющееся каждую секунду:
-```
-Error setting up exec command in container dagger-engine-v0.18.14: Container … is restarting
-```
-`docker inspect dagger-engine-v0.18.14` (внутри dind) показывает `exitCode=1, OOMKilled=false, restartCount=20+`.
-В логах самого `dagger-engine`:
+**Симптом:** в логах dind-сайдкара backend-pod'а контейнер перезапускается каждую секунду, `docker inspect` (внутри dind) показывает `exitCode=1, OOMKilled=false, restartCount=20+`. В логах самого контейнера (в инциденте 2026-04-21 это был `dagger-engine`):
 ```
 dnsmasq: failed to create inotify: No file descriptors available
 level=warning msg="error from *cgroupsv2.Manager.EventChan" error="failed to create inotify fd"
-dagger-engine: failed to create engine: failed to create network providers
+failed to create engine: failed to create network providers
 ```
 
-**Причина:** на ноде `fs.inotify.max_user_instances = 128` (Ubuntu-дефолт) уже выбран связкой `k3s-server + containerd-shim + systemd`. Dagger-engine при старте не может выделить inotify-дескриптор. Это **не** OOM, **не** диск, **не** CPU — мониторинг ресурсов ничего не покажет.
+**Причина:** на ноде `fs.inotify.max_user_instances = 128` (Ubuntu-дефолт) уже выбран связкой `k3s-server + containerd-shim + systemd`. Контейнер при старте не может выделить inotify-дескриптор. Это **не** OOM, **не** диск, **не** CPU — мониторинг ресурсов ничего не покажет.
 
 **Фикс:** поднять лимит (шаг 0 в `setup-env-server.sh` уже это делает; если окружение поднималось до добавления шага — выполнить руками):
 ```bash

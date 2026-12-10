@@ -5,7 +5,8 @@
 #   1. LOGS    — tails all pod logs, pushes to Loki on the logging host (10.0.0.3).
 #   2. METRICS — remote-writes to Prometheus on the same logging host. Production scrapes
 #                kubelet / cAdvisor / kube-state-metrics / node-exporter / CoreDNS; every other
-#                env ships only node + pod CPU, memory, disk and container-start counters.
+#                env ships only node + pod CPU, memory, disk, container-start and OOM-kill
+#                counters.
 #   3. CERT PROBES (production only) — blackbox TLS probes of the public endpoints so we get
 #                alerted BEFORE a served cert expires. This is the backstop behind the mongo
 #                cert-reloader self-heal (see infra/k8s/mongodb/mongodb.yaml).
@@ -231,6 +232,18 @@ prometheus.relabel "kubelet_counters" {
     regex         = "up|kubelet_started_containers_total|kubelet_running_pods|kubelet_running_containers"
     action        = "keep"
   }
+}
+// The kernel's count of processes it killed for lack of memory, for the Grafana OOM-kill
+// alert. /proc/vmstat is node-wide even inside this pod, so no host mount is needed.
+prometheus.exporter.unix "node" {
+  set_collectors = ["vmstat"]
+  vmstat {
+    fields = "^oom_kill$"
+  }
+}
+prometheus.scrape "node_vmstat" {
+  targets    = prometheus.exporter.unix.node.targets
+  forward_to = [prometheus.remote_write.default.receiver]
 }
 LEAN_METRICS_EOF
 fi

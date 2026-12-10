@@ -9,12 +9,17 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Optional
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
 ATTACHMENTS_SEGMENT = "attachments"
 TENANT_ARTIFACTS_SEGMENT = "tenant-artifacts"
+# Unlike the two above, tool uploads put the segment before the tenant.
+PRESIGNED_TOOL_SEGMENT = "presigned_tool"
+_STREAM_CHUNK_BYTES = 64 * 1024
 
 # Reuse one store per process+env so preview does not rebuild clients / re-log.
 _FROM_ENV: FileBlobStore | None = None
@@ -26,6 +31,7 @@ def _env_fingerprint() -> tuple:
         (os.getenv("FILE_S3_BUCKET") or "").strip(),
         (os.getenv("ARCHIVE_S3_BUCKET") or "").strip(),
         (os.getenv("ARCHIVE_S3_ENDPOINT") or "").strip(),
+        (os.getenv("ARCHIVE_S3_PUBLIC_ENDPOINT") or "").strip(),
         (os.getenv("ARCHIVE_S3_REGION") or "").strip(),
         (os.getenv("ARCHIVE_S3_ACCESS_KEY") or "").strip(),
         (os.getenv("ARCHIVE_S3_SECRET_KEY") or "").strip(),
@@ -35,6 +41,10 @@ def _env_fingerprint() -> tuple:
 
 def attachment_object_key(tenant_id: str, project_id: str, attachment_id: str) -> str:
     return f"{tenant_id}/{ATTACHMENTS_SEGMENT}/{project_id}/{attachment_id}"
+
+
+def presigned_tool_object_key(tenant_id: str, project_id: str, directory: str, filename: str) -> str:
+    return f"{PRESIGNED_TOOL_SEGMENT}/{tenant_id}/{project_id}/{directory}/{filename}"
 
 
 def tenant_artifact_object_key(tenant_id: str, artifact_id: str) -> str:
@@ -85,6 +95,32 @@ async def delete_project_attachment_prefixes(
     return deleted, failed
 
 
+@dataclass(frozen=True)
+class BlobStream:
+    """An open read of one object; ``close`` must be awaited once the chunks are read or abandoned.
+    It also iterates its chunks and closes on ``aclose``: the sandbox transfer reads this store
+    and ArchiveStore alike, as a plain async iterator."""
+
+    size: Optional[int]
+    chunks: AsyncIterator[bytes]
+    close: Callable[[], Awaitable[None]]
+
+    def __aiter__(self) -> BlobStream:
+        return self
+
+    async def __anext__(self) -> bytes:
+        return await anext(self.chunks)
+
+    async def aclose(self) -> None:
+        await self.close()
+
+
+def _is_missing_key(exc: BaseException) -> bool:
+    resp = getattr(exc, "response", None)
+    code = str(((resp.get("Error") or {}).get("Code")) or "") if isinstance(resp, dict) else ""
+    return code in ("404", "NoSuchKey", "NotFound")
+
+
 class FileBlobStore:
     """PUT/HEAD/DELETE/presign for user-file bytes. Seams are overridable in tests."""
 
@@ -92,6 +128,7 @@ class FileBlobStore:
         self,
         *,
         endpoint: Optional[str] = None,
+        public_endpoint: Optional[str] = None,
         region: Optional[str] = None,
         bucket: Optional[str] = None,
         access_key: Optional[str] = None,
@@ -100,6 +137,7 @@ class FileBlobStore:
         using_archive_bucket: bool = False,
     ):
         self.endpoint = endpoint
+        self.public_endpoint = (public_endpoint or "").strip() or None
         self.region = region
         self.bucket = bucket
         self._access_key = access_key
@@ -126,6 +164,7 @@ class FileBlobStore:
             bucket = ""
         store = cls(
             endpoint=(os.getenv("ARCHIVE_S3_ENDPOINT") or "").strip() or None,
+            public_endpoint=os.getenv("ARCHIVE_S3_PUBLIC_ENDPOINT"),
             region=(os.getenv("ARCHIVE_S3_REGION") or "").strip() or None,
             bucket=bucket or None,
             access_key=(os.getenv("ARCHIVE_S3_ACCESS_KEY") or "").strip() or None,
@@ -154,7 +193,7 @@ class FileBlobStore:
     def is_configured(self) -> bool:
         return bool(self.endpoint and self.bucket and self._access_key and self._secret_key)
 
-    def _s3_client(self):
+    def _s3_client(self, endpoint: Optional[str] = None):
         import aioboto3
         from botocore.config import Config
 
@@ -162,7 +201,7 @@ class FileBlobStore:
             self._session = aioboto3.Session()
         return self._session.client(
             "s3",
-            endpoint_url=self.endpoint,
+            endpoint_url=endpoint or self.endpoint,
             region_name=self.region,
             aws_access_key_id=self._access_key,
             aws_secret_access_key=self._secret_key,
@@ -201,15 +240,22 @@ class FileBlobStore:
                 ContentDisposition=disposition,
             )
 
+    async def copy_blob(self, source_key: str, dest_key: str) -> None:
+        await self._copy_blob(source_key, dest_key)
+
+    async def _copy_blob(self, source_key: str, dest_key: str) -> None:
+        async with self._s3_client() as s3:
+            await s3.copy_object(
+                Bucket=self.bucket,
+                CopySource={"Bucket": self.bucket, "Key": source_key},
+                Key=dest_key,
+            )
+
     async def head_blob(self, object_key: str) -> Optional[dict[str, Any]]:
         try:
             return await self._head_blob(object_key)
         except Exception as exc:
-            resp = getattr(exc, "response", None)
-            code = ""
-            if isinstance(resp, dict):
-                code = str(((resp.get("Error") or {}).get("Code")) or "")
-            if code in ("404", "NoSuchKey", "NotFound"):
+            if _is_missing_key(exc):
                 return None
             raise
 
@@ -224,14 +270,28 @@ class FileBlobStore:
         try:
             return await self._get_blob(object_key, max_bytes=max_bytes)
         except Exception as exc:
-            resp = getattr(exc, "response", None)
-            code = ""
-            if isinstance(resp, dict):
-                code = str(((resp.get("Error") or {}).get("Code")) or "")
-            if code in ("404", "NoSuchKey", "NotFound"):
+            if _is_missing_key(exc):
                 return None
             logger.warning("[ATTACH] get_blob failed key=%s: %s", object_key, exc)
             return None
+
+    async def open_blob_stream(self, object_key: str) -> Optional[BlobStream]:
+        """The object's bytes in chunks of at most 64 KiB, or None when it is missing. The
+        storage answers before this returns, so a missing object or a storage error shows
+        before any of its bytes are passed on."""
+        stack = AsyncExitStack()
+        try:
+            s3 = await stack.enter_async_context(self._s3_client())
+            response = await s3.get_object(Bucket=self.bucket, Key=object_key)
+        except BaseException as exc:
+            await stack.aclose()
+            if _is_missing_key(exc):
+                return None
+            raise
+        chunks = response["Body"].iter_chunks(_STREAM_CHUNK_BYTES)
+        stack.push_async_callback(chunks.aclose)
+        length = response.get("ContentLength")
+        return BlobStream(length if isinstance(length, int) else None, chunks, stack.aclose)
 
     async def _get_blob(self, object_key: str, *, max_bytes: int | None = None) -> bytes:
         async with self._s3_client() as s3:
@@ -242,14 +302,42 @@ class FileBlobStore:
             resp = await s3.get_object(**kwargs)
             return await resp["Body"].read()
 
-    async def presign_get(self, object_key: str, ttl_seconds: int) -> str:
-        return await self._presign(object_key, int(ttl_seconds))
+    async def presign_get(
+        self,
+        object_key: str,
+        ttl_seconds: int,
+        *,
+        public: bool = False,
+        content_disposition: str | None = None,
+    ) -> str:
+        """``public=True`` signs for ``ARCHIVE_S3_PUBLIC_ENDPOINT``, the address agents,
+        sandboxes and external MCPs reach the storage by; browser routes keep the
+        default, the backend's own address. Browser routes also pass
+        ``content_disposition``: objects written through a presigned PUT carry none."""
+        return await self._presign(
+            object_key, int(ttl_seconds), public=public, content_disposition=content_disposition
+        )
 
-    async def _presign(self, object_key: str, ttl_seconds: int) -> str:
-        async with self._s3_client() as s3:
+    # The host is part of the SigV4 signature, so a URL handed to a consumer that
+    # reaches the storage by another address must be signed for that address.
+    def _presign_client(self, public: bool):
+        return self._s3_client(self.public_endpoint if public else None)
+
+    async def _presign(
+        self,
+        object_key: str,
+        ttl_seconds: int,
+        *,
+        public: bool = False,
+        content_disposition: str | None = None,
+    ) -> str:
+        params: dict[str, Any] = {"Bucket": self.bucket, "Key": object_key}
+        if content_disposition:
+            params["ResponseContentDisposition"] = content_disposition
+        async with self._presign_client(public) as s3:
             return await s3.generate_presigned_url(
                 "get_object",
-                Params={"Bucket": self.bucket, "Key": object_key},
+                Params=params,
                 ExpiresIn=ttl_seconds,
             )
 
@@ -259,11 +347,13 @@ class FileBlobStore:
             ttl_seconds: int,
             *,
             content_type: str | None = None,
+            public: bool = False,
     ) -> str:
         return await self._presign_put(
             object_key,
             int(ttl_seconds),
             content_type=content_type,
+            public=public,
         )
 
     async def _presign_put(
@@ -272,6 +362,7 @@ class FileBlobStore:
             ttl_seconds: int,
             *,
             content_type: str | None = None,
+            public: bool = False,
     ) -> str:
         params: dict[str, Any] = {
             "Bucket": self.bucket,
@@ -281,7 +372,7 @@ class FileBlobStore:
         if content_type:
             params["ContentType"] = content_type
 
-        async with self._s3_client() as s3:
+        async with self._presign_client(public) as s3:
             return await s3.generate_presigned_url(
                 "put_object",
                 Params=params,

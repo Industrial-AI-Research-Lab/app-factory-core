@@ -19,11 +19,13 @@ truth for that state; tool_call records carry no status field to flip.
 See docs/adr/0008-tool-ledger-first-class-records.md.
 """
 
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Sequence
 from datetime import datetime, timezone
 import json
 import uuid
 import logging
+from storage.approval_query import UNSET, approvals_query, pending_query
+from storage.history_run import project_run_id
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +34,9 @@ logger = logging.getLogger(__name__)
 # oldest-first) isn't spent on records they'd throw away — tool activity
 # writes two of these per call, far faster than conversation grows.
 TOOL_LEDGER_TYPES = ("tool_call", "tool_result")
+DIAGNOSTIC_QUESTION = "diagnostic_question"
+DIAGNOSTIC_ANSWER = "diagnostic_answer"
+DIAGNOSTIC_TYPES = (DIAGNOSTIC_QUESTION, DIAGNOSTIC_ANSWER)
 
 
 # Journal payloads are stored whole (up to the 512KB spill threshold) but
@@ -56,16 +61,23 @@ def tool_payload_preview(value: Any) -> str:
     return value
 
 
+def _same_task(call: Dict[str, Any], task_id: Optional[str]) -> bool:
+    call_task = (call.get("data") or {}).get("task_id")
+    return call_task == task_id
+
+
 def pair_tool_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Pair journal records into [{"call": rec|None, "result": rec|None}].
 
-    Matching is (run_id, tool_call_id) plus sequence adjacency — a result
-    closes the EARLIEST still-open call with its key — because providers may
-    reuse a call id across rounds within one run (ADR-0008), so the id alone
-    is ambiguous. `records` must be ascending by sequence (get_messages
-    order). A call with no result stays hanging (result None); a result
-    whose call fell outside the fetched window becomes an orphan (call
-    None), anchored at its own position.
+    Matching is (run_id, task_id, tool_call_id) plus sequence adjacency — a
+    result closes the EARLIEST still-open call with its key — because
+    providers may reuse a call id across rounds within one run (ADR-0008),
+    and map items run side by side in one run as separate tasks, so the id
+    alone is ambiguous. A record stamped with no task pairs only with records
+    stamped with no task, so pre-map journals pair as before. `records` must be
+    ascending by sequence (get_messages order). A call with no result stays
+    hanging (result None); a result whose call fell outside the fetched
+    window becomes an orphan (call None), anchored at its own position.
     """
     pairs: List[Dict[str, Any]] = []
     open_by_key: Dict[Any, List[Dict[str, Any]]] = {}
@@ -78,17 +90,39 @@ def pair_tool_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if data.get("tool_call_id"):
                 open_by_key.setdefault(key, []).append(pair)
         elif rec.get("type") == "tool_result":
-            waiting = open_by_key.get(key)
-            if waiting:
-                waiting.pop(0)["result"] = rec
-            else:
+            waiting = open_by_key.get(key) or []
+            index = next(
+                (i for i, p in enumerate(waiting) if _same_task(p["call"], data.get("task_id"))),
+                None,
+            )
+            if index is None:
                 pairs.append({"call": None, "result": rec})
+            else:
+                waiting.pop(index)["result"] = rec
     return pairs
 
 
 # BSON caps integers at 8 bytes; JSON has no width limit.
 _BSON_INT64_MIN = -(2**63)
 _BSON_INT64_MAX = 2**63 - 1
+
+
+def _revert_query(
+    project_id: str,
+    after_sequence: int,
+    run_id: Optional[str],
+    include_target: bool,
+    all_workflow_runs: bool,
+) -> Dict[str, Any]:
+    query: Dict[str, Any] = {
+        "project_id": project_id,
+        "sequence": {("$gte" if include_target else "$gt"): after_sequence},
+    }
+    if all_workflow_runs:
+        query["$or"] = [{"type": {"$nin": list(DIAGNOSTIC_TYPES)}}, {"run_id": run_id}]
+    elif run_id:
+        query["run_id"] = run_id
+    return query
 
 
 def _bson_text_safe(value: Any) -> Any:
@@ -183,7 +217,9 @@ class MessageStore:
         project_id: str,
         message: Dict[str, Any],
         run_id: Optional[str] = None,
-        session=None
+        session=None,
+        *,
+        message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Append message with atomic sequence increment.
@@ -191,11 +227,23 @@ class MessageStore:
         Args:
             project_id: Project ID
             message: Message data (type, content, subtype, data, metadata)
-            run_id: Optional run ID for scoping
-        
+            run_id: The run the message belongs to; without one, the project's
+                run (storage.history_run). A message with no run to name is
+                stored with an explicit null.
+
         Returns:
             The complete message with id, sequence, and created_at
         """
+        run_id = run_id or await project_run_id(
+            self.db.db.runs, project_id, session=session
+        )
+        if not run_id:
+            logger.warning(
+                "[RUN_ID] project_id=%s type=%s — no run to name; the message shows in no run's view",
+                project_id,
+                message.get("type", "system"),
+            )
+
         # Atomic increment using MongoDB $inc
         seq_doc = await self.sequences.find_one_and_update(
             {"project_id": project_id},
@@ -206,7 +254,7 @@ class MessageStore:
         )
         
         sequence = seq_doc["sequence"]
-        message_id = str(uuid.uuid4())
+        message_id = message_id or str(uuid.uuid4())
         # Emit a TZ-aware ISO string (e.g. "2026-05-06T14:38:05.123+00:00").
         # JS `new Date(s)` parses naive ISO strings as LOCAL time, which made
         # the chat order user messages before earlier agent thoughts and
@@ -228,12 +276,9 @@ class MessageStore:
                 **(message.get("metadata") or {})  # Merge metadata into data
             }) if message.get("data") or message.get("metadata") else None,
             "status": message.get("status"),
+            "run_id": run_id,
         }
-        
-        # Add run_id if provided
-        if run_id:
-            full_message["run_id"] = run_id
-        
+
         await self.messages.insert_one(full_message, session=session)
         
         # Remove MongoDB _id before returning
@@ -281,17 +326,13 @@ class MessageStore:
             "sequence": {"$gt": after_sequence}
         }
 
-        if exclude_types:
-            query["type"] = {"$nin": list(exclude_types)}
-        elif only_types:
+        if only_types:
             query["type"] = {"$in": list(only_types)}
+        else:
+            query["type"] = {"$nin": [*(exclude_types or ()), *DIAGNOSTIC_TYPES]}
 
         if run_id:
-            # Project-lineage messages without run_id (initial user prompt written
-            # before any run is active, gate-response user messages) belong to the
-            # whole project, not a specific run — include them in every run's view.
-            # See docs/bug-chat-first-message-hidden.md.
-            query["$or"] = [{"run_id": run_id}, {"run_id": {"$exists": False}}]
+            query["run_id"] = run_id
         
         cursor = self.messages.find(
             query,
@@ -408,9 +449,47 @@ class MessageStore:
         return await cursor.to_list(length=None)
 
     async def get_latest_sequence(self, project_id: str) -> int:
-        """Get the latest sequence number for a project."""
+        """Highest allocated message or file stamp, including slots left empty by revert."""
         doc = await self.sequences.find_one({"project_id": project_id})
         return doc["sequence"] if doc else 0
+
+    async def get_max_message_sequence(self, project_id: str) -> int:
+        """Exclude file-only allocations and assistant history when identifying the last run with workflow messages."""
+        if not project_id:
+            return 0
+        pipeline = [
+            {"$match": {"project_id": project_id, "type": {"$nin": list(DIAGNOSTIC_TYPES)}}},
+            {"$group": {"_id": None, "max_seq": {"$max": "$sequence"}}},
+        ]
+        rows = await self.messages.aggregate(pipeline).to_list(length=1)
+        if not rows or rows[0].get("max_seq") is None:
+            return 0
+        return int(rows[0]["max_seq"])
+
+    async def get_run_sequence_bounds(
+        self, project_id: str, run_id: str
+    ) -> Optional[tuple]:
+        """Asking about an old run must not extend its window for files stored without a run ID."""
+        if not project_id or not run_id:
+            return None
+        pipeline = [
+            {"$match": {"project_id": project_id, "run_id": run_id, "type": {"$nin": list(DIAGNOSTIC_TYPES)}}},
+            {
+                "$group": {
+                    "_id": None,
+                    "min_seq": {"$min": "$sequence"},
+                    "max_seq": {"$max": "$sequence"},
+                }
+            },
+        ]
+        rows = await self.messages.aggregate(pipeline).to_list(length=1)
+        if not rows:
+            return None
+        min_seq = rows[0].get("min_seq")
+        max_seq = rows[0].get("max_seq")
+        if min_seq is None or max_seq is None:
+            return None
+        return int(min_seq), int(max_seq)
 
     async def claim_next_sequence(self, project_id: str) -> int:
         """
@@ -461,7 +540,7 @@ class MessageStore:
         }
 
         if run_id:
-            query["$or"] = [{"run_id": run_id}, {"run_id": {"$exists": False}}]
+            query["run_id"] = run_id
         
         cursor = self.messages.find(
             query,
@@ -532,72 +611,71 @@ class MessageStore:
         return doc
 
     async def resolve_approval_by_approval_id(
-        self,
-        approval_id: str,
-        status: str,
-        resolution: Optional[Dict[str, Any]] = None,
-        *,
-        expected_data: Optional[Dict[str, Any]] = None,
+        self, approval_id: str, status: str,
+        resolution: Optional[Dict[str, Any]] = None, *,
+        project_id=UNSET, run_id=UNSET, gate_node_id=UNSET, expected_data=UNSET,
     ) -> Optional[Dict[str, Any]]:
-        """Atomically resolve a still-pending approval and store its decision."""
+        """None means invalid guard arguments or no matching pending row.
+
+        Driver errors leave the write outcome unknown.
+        """
+        query = pending_query(approval_id, project_id, run_id, gate_node_id, expected_data)
+        if query is None:
+            return None
         updates: Dict[str, Any] = {"status": status}
         if isinstance(resolution, dict):
             updates["data.resolution"] = resolution
-        query: Dict[str, Any] = {
-            "data.approval_id": approval_id,
-            "type": "approval",
-            "status": "pending",
-        }
-        if expected_data is not None:
-            query["data"] = expected_data
+        doc = await self.messages.find_one_and_update(
+            query, {"$set": updates}, return_document=True,
+        )
+        if doc:
+            doc.pop("_id", None)
+        return doc
+
+    async def supersede_approval_by_approval_id(
+        self, approval_id: str, successor_id: str, version: int, *,
+        project_id, run_id, gate_node_id, expected_data,
+    ) -> Optional[Dict[str, Any]]:
+        """None means invalid arguments or no matching pending row.
+
+        A raised database error leaves the outcome unknown: the write may have landed.
+        """
+        query = pending_query(approval_id, project_id, run_id, gate_node_id, expected_data)
+        if query is None or not isinstance(successor_id, str) or successor_id in ("", approval_id):
+            return None
         doc = await self.messages.find_one_and_update(
             query,
-            {"$set": updates},
+            {"$set": {
+                "status": "superseded",
+                "data.superseded_by_approval_id": successor_id,
+                "data.version": version,
+            }},
             return_document=True,
         )
         if doc:
             doc.pop("_id", None)
         return doc
 
-    async def update_approval_data_by_approval_id(
-        self,
-        approval_id: str,
-        new_data: Dict[str, Any],
-        *,
-        project_id: str,
-        run_id: Optional[str],
-        gate_node_id: str,
-        expected_data: Dict[str, Any],
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Replace the `data` field of an approval message identified by its
-        approval_id. Used by the refine flow (`_refine_approval_core`) when
-        the user's feedback regenerates the approval payload but the
-        approval_id (and the FSM polling it) must stay the same — see
-        api/routes/approvals.py for the wider contract.
+    async def get_pending_approvals_for_watch(self, project_id, before_sequence, *, run_id=UNSET):
+        query = approvals_query(project_id, run_id=run_id, before_sequence=before_sequence)
+        return await self.messages.find(query, {"_id": 0}).to_list(length=None)
 
-        approval_id is preserved inside data even if the caller forgot to
-        include it: the FE keys off `data.approval_id` and dropping it would
-        orphan the row from the resolve endpoint.
-        """
-        merged = dict(new_data or {})
-        merged["approval_id"] = approval_id
-        doc = await self.messages.find_one_and_update(
-            {
-                "data.approval_id": approval_id,
-                "data.gate_node_id": gate_node_id,
-                "type": "approval",
-                "status": "pending",
-                "project_id": project_id,
-                "run_id": run_id,
-                "data": expected_data,
-            },
-            {"$set": {"data": merged}},
-            return_document=True,
-        )
-        if doc:
-            doc.pop("_id", None)
-        return doc
+    async def get_approvals_by_ids(self, project_id, approval_ids, *, run_id=UNSET):
+        if not approval_ids:
+            return []
+        query = approvals_query(project_id, approval_ids, run_id=run_id)
+        docs = await self.messages.find(query, {"_id": 0}).to_list(length=None)
+        for doc in docs:
+            if doc.get("subtype") and not doc.get("gate_type"):
+                doc["gate_type"] = doc["subtype"]
+        return docs
+
+    async def get_approval_states(self, project_id, approval_ids, *, run_id=UNSET):
+        if not approval_ids:
+            return []
+        query = approvals_query(project_id, approval_ids, run_id=run_id)
+        fields = {"_id": 0, "status": 1, "data.approval_id": 1, "data.revision": 1}
+        return await self.messages.find(query, fields).to_list(length=None)
 
     async def get_approval_by_id(self, approval_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -809,7 +887,8 @@ class MessageStore:
         agent_id: Optional[str] = None,
         task_id: Optional[str] = None,
         pending_input: Optional[Dict[str, Any]] = None,
-        workflow_node_id: Optional[str] = None
+        workflow_node_id: Optional[str] = None,
+        mcp_server: Optional[str] = None
     ) -> Dict[str, Any]:
         """Persist an LLM tool call before it executes (tool ledger).
 
@@ -820,19 +899,24 @@ class MessageStore:
         ({origin, routing_key}) for direct answer routing; nothing populates
         it yet. ``workflow_node_id`` lets restart recovery map an interrupted
         attempt back to the workflow node to re-enter; records written before
-        this field existed simply can't auto-resume.
+        this field existed simply can't auto-resume. ``mcp_server`` is stored
+        only when given: built-in tools and records written before it existed
+        have no such field.
         """
+        data = {
+            "tool_call_id": tool_call_id,
+            "name": name,
+            "arguments": arguments,
+            "agent_id": agent_id,
+            "task_id": task_id,
+            "pending_input": pending_input,
+            "workflow_node_id": workflow_node_id,
+        }
+        if mcp_server:
+            data["mcp_server"] = mcp_server
         return await self.append(project_id, {
             "type": "tool_call",
-            "data": {
-                "tool_call_id": tool_call_id,
-                "name": name,
-                "arguments": arguments,
-                "agent_id": agent_id,
-                "task_id": task_id,
-                "pending_input": pending_input,
-                "workflow_node_id": workflow_node_id,
-            },
+            "data": data,
         }, run_id=run_id)
 
     async def append_tool_result(
@@ -852,7 +936,9 @@ class MessageStore:
         ``result`` is expected to be pre-bounded by the caller's tool boundary
         (oversized payloads were already swapped for an archive_ref placeholder
         by ArchiveStore.maybe_spill) so the document stays far below Mongo's
-        16 MB cap. ``status`` is "ok" or "error".
+        16 MB cap. ``status`` is only ``"ok"`` or ``"error"``: domain tool
+        failure (executor ``failed`` / nonzero exit) is recorded as ``"error"``
+        like infra failure; executor detail stays in ``result`` (ADR 0021).
         """
         return await self.append(project_id, {
             "type": "tool_result",
@@ -866,24 +952,14 @@ class MessageStore:
             },
         }, run_id=run_id, session=session)
 
-    async def reset_sequence(self, project_id: str, new_sequence: int = 0) -> None:
-        """
-        Reset sequence number for a project (used in revert scenarios).
-
-        WARNING: This should only be used during revert operations.
-        """
-        await self.sequences.update_one(
-            {"project_id": project_id},
-            {"$set": {"sequence": new_sequence}},
-            upsert=True
-        )
-    
     async def delete_messages_after_sequence(
         self,
         project_id: str,
         after_sequence: int,
         run_id: Optional[str] = None,
-        include_target: bool = False
+        include_target: bool = False,
+        *,
+        all_workflow_runs: bool = False,
     ) -> int:
         """
         Delete messages after a given sequence number (for revert).
@@ -891,50 +967,57 @@ class MessageStore:
         Args:
             project_id: Project ID
             after_sequence: Delete messages with sequence > this value (or >= if include_target)
-            run_id: Optional run ID filter
+            run_id: Optional run ID filter. With all_workflow_runs, only assistant history is scoped to this run.
             include_target: If True, delete messages with sequence >= after_sequence
         
         Returns:
             Number of messages deleted
         """
-        seq_op = "$gte" if include_target else "$gt"
-        query = {
-            "project_id": project_id,
-            "sequence": {seq_op: after_sequence}
-        }
-        
-        if run_id:
-            query["run_id"] = run_id
+        query = _revert_query(project_id, after_sequence, run_id, include_target, all_workflow_runs)
 
-        await self._sweep_reverted_attachments(project_id, dict(query), run_id=run_id)
+        await self._sweep_reverted_attachments(
+            project_id, dict(query), run_id=None if all_workflow_runs else run_id
+        )
 
         result = await self.messages.delete_many(query)
         
-        # Update sequence counter (if including target, reset to target-1)
-        new_seq = after_sequence - 1 if include_target else after_sequence
-        await self.reset_sequence(project_id, new_seq)
+        # Keep the allocator monotonic: a sibling run or an in-flight append may own a later slot.
+        summary_boundary = after_sequence - 1 if include_target else after_sequence
 
-        # Revert sweep (AppFactory-149, ADR-0014): drop rolling-summary versions that
-        # cover now-deleted messages. new_seq is the surviving max sequence, so a
-        # version whose covered range runs past it is stale. This lives at the one
-        # delete choke point every revert path funnels through (revert_manager and
-        # shared_context.truncate_conversation both land here), so no path can
-        # rewind messages yet leave a summary of them behind. The store is a
-        # sibling on the backend; if it is absent (older fakes) or the sweep fails,
-        # the revert still succeeds — a stale summary is recoverable and gets
-        # re-folded, a failed revert is not.
         rolling_summary_store = getattr(self.db, "rolling_summary_store", None)
         if rolling_summary_store is not None:
             try:
-                await rolling_summary_store.delete_versions_after_sequence(project_id, new_seq)
+                await rolling_summary_store.delete_versions_after_sequence(project_id, summary_boundary)
             except Exception as exc:
                 logger.warning(
                     "[REVERT] rolling-summary sweep failed for %s at seq %s: %s",
-                    project_id, new_seq, exc,
+                    project_id, summary_boundary, exc,
                 )
 
         logger.info(f"Deleted {result.deleted_count} messages {'from' if include_target else 'after'} sequence {after_sequence}")
         return result.deleted_count
+
+    async def tool_results_after_sequence(
+        self,
+        project_id: str,
+        after_sequence: int,
+        run_id: Optional[str] = None,
+        include_target: bool = False,
+        *,
+        all_workflow_runs: bool = False,
+        fields: Sequence[str] = (),
+    ) -> List[Dict[str, Any]]:
+        """The results of the tool calls that delete_messages_after_sequence with
+        the same arguments would delete, each holding only ``fields``."""
+        query = _revert_query(project_id, after_sequence, run_id, include_target, all_workflow_runs)
+        query["type"] = "tool_result"
+        projection = {f"data.result.{field}": 1 for field in fields} or {"data.result": 1}
+        results: List[Dict[str, Any]] = []
+        async for doc in self.messages.find(query, projection):
+            result = (doc.get("data") or {}).get("result")
+            if isinstance(result, dict):
+                results.append(result)
+        return results
 
     async def _sweep_reverted_attachments(
         self,

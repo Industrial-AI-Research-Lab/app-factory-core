@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from storage.attachment_source import ATTACHMENT_SOURCE_USER, attachment_source, attachment_source_filter
 from storage.file_blob_store import (
     FileBlobStore,
     attachment_object_key,
@@ -87,6 +88,7 @@ class FileAttachmentStore:
                         "content_type": item["content_type"],
                         "size_bytes": item["size_bytes"],
                         "object_key": key,
+                        "source": ATTACHMENT_SOURCE_USER,
                         "created_by": created_by,
                         "created_at": now,
                     }
@@ -116,6 +118,67 @@ class FileAttachmentStore:
         )
         return docs
 
+    async def clone_attachments_for_restart(
+        self,
+        *,
+        tenant_id: str,
+        dest_project_id: str,
+        dest_message_id: Optional[str],
+        dest_message_sequence: Optional[int],
+        run_id: Optional[str],
+        created_by: Optional[str],
+        attachments: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Copies are new objects under dest_project_id, so reverting the new
+        project never deletes the source's files; rollback on failure touches
+        only what this call created."""
+        if not self.blob_store.is_configured():
+            raise FileUploadError("object storage not configured", status_code=503)
+        now = datetime.now(timezone.utc)
+        docs: list[dict[str, Any]] = []
+        dest_keys: list[str] = []
+        try:
+            for source in attachments:
+                attachment_id = uuid.uuid4().hex
+                dest_key = attachment_object_key(tenant_id, dest_project_id, attachment_id)
+                await self.blob_store.copy_blob(source["object_key"], dest_key)
+                dest_keys.append(dest_key)
+                docs.append(
+                    {
+                        "_id": attachment_id,
+                        "tenant_id": tenant_id,
+                        "project_id": dest_project_id,
+                        "message_id": dest_message_id,
+                        "message_sequence": dest_message_sequence,
+                        "run_id": run_id,
+                        "filename": source.get("filename"),
+                        "content_type": source.get("content_type"),
+                        "size_bytes": source.get("size_bytes"),
+                        "object_key": dest_key,
+                        "source": attachment_source(source),
+                        "created_by": created_by,
+                        "created_at": now,
+                    }
+                )
+            await self.user_attachments.insert_many(docs)
+        except Exception as exc:
+            logger.error(
+                "[RESTART] clone_attachments_for_restart failed dest_project=%s: %s",
+                dest_project_id,
+                exc,
+            )
+            await self.blob_store.delete_keys(dest_keys)
+            if docs:
+                await self.user_attachments.delete_many({"_id": {"$in": [d["_id"] for d in docs]}})
+            raise FileUploadError("failed to copy attachments", status_code=500) from exc
+        logger.info(
+            "[RESTART] cloned count=%d dest_project=%s tenant=%s",
+            len(docs),
+            dest_project_id,
+            tenant_id,
+        )
+        return docs
+
     async def create_user_attachment(
             self,
             *,
@@ -124,12 +187,15 @@ class FileAttachmentStore:
             filename: str,
             content_type: str,
             object_key: str,
+            source: str,
             created_by: Optional[str] = None,
+            size_bytes: int = 0,
+            attachment_id: Optional[str] = None,
     ) -> dict[str, Any]:
         if not self.blob_store.is_configured():
             raise FileUploadError("object storage not configured", status_code=503)
 
-        attachment_id = uuid.uuid4().hex
+        attachment_id = attachment_id or uuid.uuid4().hex
 
         now = datetime.now(timezone.utc)
 
@@ -142,8 +208,9 @@ class FileAttachmentStore:
             "run_id": None,
             "filename": filename,
             "content_type": content_type,
-            "size_bytes": 0,
+            "size_bytes": size_bytes,
             "object_key": object_key,
+            "source": source,
             "created_by": created_by,
             "created_at": now,
         }
@@ -256,7 +323,13 @@ class FileAttachmentStore:
         return await cursor.to_list(length=self._message_attachment_fetch_cap(len(ids)))
 
     async def list_user_attachments(
-        self, *, tenant_id: str, project_id: str, limit: int = 200, skip: int = 0
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        limit: int = 200,
+        skip: int = 0,
+        source: str | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Newest-first list. Returns (rows, truncated) when more than ``limit`` exist."""
         scope = self._user_attachment_scope(tenant_id, project_id)
@@ -264,8 +337,9 @@ class FileAttachmentStore:
             return [], False
         cap = max(1, min(int(limit), 500))
         offset = max(0, int(skip))
+        query = {**scope, **attachment_source_filter(source)} if source else scope
         cursor = (
-            self.user_attachments.find(scope)
+            self.user_attachments.find(query)
             .sort([("created_at", -1)])
             .skip(offset)
         )
@@ -273,9 +347,10 @@ class FileAttachmentStore:
         truncated = len(rows) > cap
         if truncated:
             logger.warning(
-                "[ATTACH] list truncated tenant=%s project=%s cap=%d skip=%d",
+                "[ATTACH] list truncated tenant=%s project=%s source=%s cap=%d skip=%d",
                 tenant_id,
                 project_id,
+                source or "any",
                 cap,
                 offset,
             )

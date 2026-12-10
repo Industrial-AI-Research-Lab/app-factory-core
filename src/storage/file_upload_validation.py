@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from io import BytesIO
+from zipfile import is_zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,55 +18,7 @@ DEFAULT_MAX_BYTES = 25 * 1024 * 1024
 # Slack for multipart framing + text fields (content, metadata, project create fields).
 MULTIPART_TEXT_OVERHEAD_BYTES = 1 * 1024 * 1024
 GENERIC_UPLOAD_MIME = "application/octet-stream"
-
-# Product allowlist (F1). Both extension and MIME: renaming .exe to .pdf is not enough.
-# kind -> (extensions, MIME types). octet-stream is accepted for any allowed ext.
-# Edit here to add a type; UI accept= mirrors extensions.
-ALLOWED_UPLOAD_KINDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "pdf": ((".pdf",), ("application/pdf",)),
-    "docx": (
-        (".docx",),
-        (
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "application/zip",
-        ),
-    ),
-    "xlsx": (
-        (".xlsx",),
-        (
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "application/zip",
-        ),
-    ),
-    "txt": ((".txt",), ("text/plain",)),
-    "md": ((".md",), ("text/markdown", "text/x-markdown", "text/plain")),
-    "py": ((".py",), ("text/x-python", "text/plain", "application/x-python")),
-    "csv": (
-        (".csv",),
-        ("text/csv", "application/csv", "text/plain", "application/vnd.ms-excel"),
-    ),
-    "json": ((".json",), ("application/json", "text/json", "text/plain")),
-    "sqlite3": ((".sqlite3",), ("application/vnd.sqlite3", "application/x-sqlite3")),
-    "jsonl": (
-        (".jsonl",),
-        ("application/jsonl", "application/x-ndjson", "application/ndjson", "text/plain"),
-    ),
-    "html": ((".html",), ("text/html", "application/xhtml+xml", "text/plain")),
-    "png": ((".png",), ("image/png",)),
-    "jpg": ((".jpg", ".jpeg"), ("image/jpeg", "image/jpg")),
-}
-
-
-def _mime_by_ext() -> dict[str, frozenset[str]]:
-    out: dict[str, frozenset[str]] = {}
-    for exts, mimes in ALLOWED_UPLOAD_KINDS.values():
-        allowed = frozenset(m.lower() for m in mimes)
-        for ext in exts:
-            out[ext.lower()] = allowed
-    return out
-
-
-ALLOWED_MIME_BY_EXT = _mime_by_ext()
+_MIME_TYPE_RE = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}")
 
 
 class FileUploadError(Exception):
@@ -128,17 +83,19 @@ def sanitize_filename(name: str) -> str:
     return raw
 
 
-def check_upload_type(filename: str, content_type: str) -> str:
-    """Require allowlisted extension and a MIME that matches that extension."""
+def normalize_content_type(content_type: str) -> str:
+    """The sender's MIME without parameters. Any file type is accepted, but the value
+    goes back out in download headers, so anything not shaped like ``type/subtype``
+    is stored as generic binary."""
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    return ctype if _MIME_TYPE_RE.fullmatch(ctype) else GENERIC_UPLOAD_MIME
 
-    ext = Path(filename).suffix.lower()
-    allowed = ALLOWED_MIME_BY_EXT.get(ext)
-    if not allowed:
-        _reject("file type not allowed")
-    ctype = (content_type or "").split(";")[0].strip().lower() or GENERIC_UPLOAD_MIME
-    if ctype != GENERIC_UPLOAD_MIME and ctype not in allowed:
-        _reject("content type not allowed")
-    return "application/jsonl" if ext == ".jsonl" else ctype
+
+def _validate_docx_template(data: bytes) -> None:
+    # Full ZIP/XML parsing belongs to the resource-limited MCP worker.
+    # The API only recognizes the container and preserves its binary bytes.
+    if not is_zipfile(BytesIO(data)):
+        _reject("invalid DOCX template package")
 
 
 def validate_batch(
@@ -163,6 +120,17 @@ def validate_batch(
         if size > rules.max_bytes:
             _reject(f"file too large (max {rules.max_bytes} bytes)")
         filename = sanitize_filename(str(item.get("filename") or ""))
-        content_type = check_upload_type(filename, str(item.get("content_type") or ""))
+        content_type = normalize_content_type(str(item.get("content_type") or ""))
+        if filename.lower().endswith(".docx.j2"):
+            _validate_docx_template(data)
+            content_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        elif Path(filename).suffix.lower() == ".j2":
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                _reject("template must be UTF-8 text")
+            if "\x00" in text:
+                _reject("template contains NUL")
+            content_type = "application/xml" if filename.lower().endswith(".xml.j2") else "text/plain"
         out.append({**item, "filename": filename, "content_type": content_type, "size_bytes": size})
     return out

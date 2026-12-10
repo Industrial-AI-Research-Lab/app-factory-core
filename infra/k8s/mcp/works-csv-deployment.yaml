@@ -1,0 +1,164 @@
+# works-csv MCP (CSV normalization, S3 result link). Operator steps: docs/mcp/deployment.md (Kubernetes).
+# Secrets live only in Secret `oil-gas-works-csv-secrets`, never in this file.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oil-gas-works-csv
+  labels:
+    app: oil-gas-works-csv
+spec:
+  replicas: 1 # Stateful by default. Multiple stateful replicas require session affinity.
+  selector:
+    matchLabels:
+      app: oil-gas-works-csv
+  strategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: oil-gas-works-csv
+    spec:
+      terminationGracePeriodSeconds: 320
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001 # matches Dockerfile `useradd --uid 10001`
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: works-csv
+          image: registry.example.invalid/oil-gas/works-csv-mcp:REPLACE-WITH-IMMUTABLE-TAG # OPERATOR: override via kustomization `images:`
+          imagePullPolicy: Always # see kustomization.yaml: the tag is a required, non-placeholder value
+          ports:
+            - name: mcp
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "8080"
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: oil-gas-works-csv-secrets
+                  key: AWS_ACCESS_KEY_ID
+                  optional: true # absent = no S3 access: the S3 tools refuse
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: oil-gas-works-csv-secrets
+                  key: AWS_SECRET_ACCESS_KEY
+                  optional: true
+            - name: AWS_ENDPOINT_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-works-csv-config
+                  key: AWS_ENDPOINT_URL
+                  optional: true
+            - name: AWS_DEFAULT_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-works-csv-config
+                  key: AWS_DEFAULT_REGION
+                  optional: true
+            - name: WORKS_CSV_ALLOWED_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-works-csv-config
+                  key: WORKS_CSV_ALLOWED_HOSTS
+            - name: WORKS_CSV_ALLOWED_S3_BUCKETS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-works-csv-config
+                  key: WORKS_CSV_ALLOWED_S3_BUCKETS
+            - name: WORKS_CSV_MAX_CONCURRENT
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-works-csv-config
+                  key: WORKS_CSV_MAX_CONCURRENT
+                  optional: true # default 2; size memory and /tmp before increasing
+            - name: S3_RESULT_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-works-csv-config
+                  key: S3_RESULT_BUCKET
+            - name: S3_RESULT_PREFIX
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-works-csv-config
+                  key: S3_RESULT_PREFIX
+                  optional: true
+            - name: MCP_ALLOWED_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-works-csv-config
+                  key: MCP_ALLOWED_HOSTS
+            - name: MCP_ALLOWED_ORIGINS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-works-csv-config
+                  key: MCP_ALLOWED_ORIGINS
+            - name: MCP_STATELESS_HTTP
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-works-csv-config
+                  key: MCP_STATELESS_HTTP
+                  optional: true
+          # Liveness: TCP only (the same rule as the other two services).
+          livenessProbe:
+            tcpSocket:
+              port: mcp
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          startupProbe:
+            tcpSocket:
+              port: mcp
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 12
+          # Readiness: MCP-level (initialize + tools/list); a failure removes the pod from the Service.
+          readinessProbe:
+            exec:
+              command:
+                - python3
+                - /probe/readiness_probe.py
+                - works_csv_normalize_inline
+                - works_csv_write_normalized
+                - works_csv_download_normalize_upload
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 10
+            successThreshold: 1
+            failureThreshold: 3
+          resources: # mirrors compose limits (1 CPU / 256Mi) with a lower request floor
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+          volumeMounts:
+            - name: readiness-probe
+              mountPath: /probe
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp # writable temp for a read-only rootfs
+      volumes:
+        - name: readiness-probe
+          configMap:
+            name: mcp-readiness-probe
+            defaultMode: 0555
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

@@ -1,0 +1,20 @@
+[server]
+host = "127.0.0.1"
+port = 8090
+
+[runtime]
+type = "docker"
+execd_image = "opensandbox/execd:v1.1.0"
+
+[egress]
+image = "opensandbox/egress:v1.1.7"
+mode = "dns+nft"
+
+[docker]
+network_mode = "bridge"
+port_range_min = 20000
+port_range_max = 29999
+
+[store]
+type = "sqlite"
+path = "/root/.opensandbox/opensandbox.db"

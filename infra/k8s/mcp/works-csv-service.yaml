@@ -1,0 +1,25 @@
+# Service for the works-csv MCP (companion to works-csv-deployment.yaml).
+# ClusterIP only: the MCP endpoint /mcp is consumed inside the cluster
+# (AppFactory backend, streamable-http mode). Port 8080 matches server PORT and Dockerfile EXPOSE.
+#
+# OPERATOR — must set before apply:
+#  1. namespace — injected by kustomization.yaml (placeholder `oil-gas-mcp`).
+#  2. DNS name for the AppFactory MCP registration (MCPServerDiscoverRequest.endpoint), e.g.
+#     http://oil-gas-works-csv.<namespace>.svc.cluster.local:8080/mcp
+#     — the endpoint URL is registered in AppFactory, NOT hardcoded here.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oil-gas-works-csv
+  labels:
+    app: oil-gas-works-csv
+spec:
+  type: ClusterIP
+  selector:
+    app: oil-gas-works-csv
+  ports:
+    - name: mcp
+      port: 8080
+      targetPort: mcp
+      protocol: TCP

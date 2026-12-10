@@ -1,14 +1,14 @@
 # Inotify limits на k3s-нодах
 
 **Блок:** Infrastructure / DevOps
-**Приоритет:** Критический (без этой настройки dagger-engine в dind не запустится)
-**Применимо:** все Hetzner-ноды, где крутится k3s + backend-под с dind/dagger (dev, staging, production)
+**Приоритет:** Критический (без этой настройки контейнеры в dind могут не стартовать: не хватает inotify-дескрипторов)
+**Применимо:** все Hetzner-ноды, где крутится k3s + backend-под с dind (dev, staging, production)
 
 ---
 
 ## TL;DR
 
-На новых Ubuntu/Debian-нодах `fs.inotify.max_user_instances` по умолчанию = **128**. Этот лимит общий для всех процессов одного UID на хостовом ядре (включая все контейнеры, где процесс работает от root). На k3s-ноде `k3s-server` + `systemd` + десяток `containerd-shim` выбирают бакет за несколько минут. Как только лимит упёрт, `dagger-engine` внутри `dind`-сайдкара не может выделить inotify-дескриптор при старте и падает в крэш-луп; создание проекта через `POST /api/projects` возвращает 500.
+На новых Ubuntu/Debian-нодах `fs.inotify.max_user_instances` по умолчанию = **128**. Этот лимит общий для всех процессов одного UID на хостовом ядре (включая все контейнеры, где процесс работает от root). На k3s-ноде `k3s-server` + `systemd` + десяток `containerd-shim` выбирают бакет за несколько минут. Как только лимит упёрт, контейнер внутри `dind`-сайдкара может не получить inotify-дескриптор при старте и упасть в крэш-луп.
 
 **Фикс на каждой k3s-ноде:** поднять лимит до 1024 и зафиксировать в `/etc/sysctl.d/`.
 
@@ -21,7 +21,7 @@
 - `k3s-server` — наблюдение за `/etc/rancher/k3s/` и kubelet-мониторинг pod-ов
 - `containerd-shim` — мониторинг cgroupsv2 EventChan для каждого контейнера
 - `systemd` — наблюдение за unit-файлами
-- `dnsmasq` внутри `dagger-engine` — следит за `/etc/hosts`
+- `dnsmasq` внутри `dagger-engine` (провайдер container-use удалён) — следил за `/etc/hosts`
 - Hot-reload конфигов, tail логов, file watchers в приложениях
 
 Программа зовёт `inotify_init()`, ядро выдаёт один **инстанс** (один fd = одна «сессия наблюдения»). Внутри инстанса можно подписаться на много файлов (это отдельный лимит `max_user_watches`), но сам инстанс — это один канал.
@@ -30,7 +30,7 @@
 
 Когда бакет полон, следующий `inotify_init()` возвращает `ENFILE`. Ошибка в логах приложений выглядит по-разному и вводит в заблуждение:
 
-- dagger-engine: `error from *cgroupsv2.Manager.EventChan error="failed to create inotify fd"`
+- контейнеры в dind: `error from *cgroupsv2.Manager.EventChan error="failed to create inotify fd"`
 - dnsmasq: `failed to create inotify: No file descriptors available`
 - node_exporter / alloy / прочие: `too many open files`
 
@@ -53,9 +53,7 @@
 
 ---
 
-## Симптомы, которые наблюдали
-
-На dev (2026-04-21) и потенциально на staging:
+## Симптомы
 
 1. `POST /api/projects` → 500 Internal Server Error.
 2. В backend-логах:
@@ -131,8 +129,8 @@ sudo sysctl -w fs.inotify.max_user_watches=524288
 # 2. Зафиксировать, чтобы пережило ребут
 sudo tee /etc/sysctl.d/99-k8s-inotify.conf > /dev/null <<'EOF'
 # Raised to accommodate many containers sharing uid=0 on the host kernel.
-# Default 128 is quickly exhausted by k3s + containerd-shim + dind/dagger,
-# causing dagger-engine crash-loops ("failed to create inotify fd").
+# Default 128 is quickly exhausted by k3s + containerd-shim + dind,
+# causing container crash-loops ("failed to create inotify fd").
 fs.inotify.max_user_instances=1024
 fs.inotify.max_user_watches=524288
 EOF
@@ -141,20 +139,11 @@ EOF
 sysctl fs.inotify.max_user_instances fs.inotify.max_user_watches
 ```
 
-Изменение применяется мгновенно. Pod-ы перезапускать не нужно — `dagger-engine` в dind поднимется сам на следующей попытке рестарта (обычно в течение минуты).
+Изменение применяется мгновенно. Pod-ы перезапускать не нужно — упавший контейнер в dind поднимется сам на следующей попытке рестарта (обычно в течение минуты).
 
 **Безопасность:** inotify-инстансы стоят копейки по памяти (несколько KB каждый), ставить 1024 — стандартная рекомендация для k8s-нод (k3s docs, kubeadm docs, elasticsearch docs и т.д.). Обратный ход — убрать файл `/etc/sysctl.d/99-k8s-inotify.conf` и выполнить `sysctl --system`.
 
----
-
-## Текущее состояние окружений (2026-04-21)
-
-| окружение | лимит | фиксация | статус |
-|---|---|---|---|
-| production (`159.69.86.33`) | 1024 | `/etc/sysctl.d/99-inotify.conf` | ок |
-| staging (`188.245.251.211`) | 1024 | `/etc/sysctl.d/99-k8s-inotify.conf` | ок (исправлено 2026-04-21) |
-| dev (`204.168.180.248`) | 1024 | `/etc/sysctl.d/99-k8s-inotify.conf` | ок (исправлено 2026-04-21) |
-| logging (`46.225.223.7`) | 128 | — | не критично (нет k3s/dagger) |
+В репозитории есть и скрипт `infra/monitoring/fix-inotify.sh` с тем же фиксом. Он пишет другой файл, `/etc/sysctl.d/99-inotify.conf`, и кроме двух лимитов выше ставит `fs.file-max = 2097152`. Значения inotify у обоих одинаковые, поэтому на ноде, где применяли оба способа, конфликта нет; при откате удалите оба файла.
 
 ---
 
@@ -170,8 +159,8 @@ sysctl fs.inotify.max_user_instances fs.inotify.max_user_watches
 
 - `docker inspect` показывает `OOMKilled=false`
 - `free -h` показывает несколько GB свободной памяти
-- `ulimit -n` внутри dind — миллион (задаётся в entrypoint dagger)
+- `ulimit -n` внутри dind — миллион (на момент инцидента; задавалось в entrypoint dagger)
 - В `dmesg` нет `killed process` / `oom-killer`
-- Ошибки стабильно повторяются при каждом рестарте движка — значит, детерминированная, а не race condition ресурсов
+- Ошибки стабильно повторяются при каждом рестарте контейнера — значит, детерминированная, а не race condition ресурсов
 
 Единственный надёжный маркер — **сравнить `uid=0 inotify_instances` с `fs.inotify.max_user_instances`**. Если совпадают (или близки), проблема в этом.

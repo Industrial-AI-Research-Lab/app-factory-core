@@ -1,0 +1,256 @@
+# Semantic Mapping MCP (project works to the works of the normative catalog). Operator steps: docs/mcp/deployment.md (Kubernetes).
+# Secrets live only in Secret `oil-gas-semantic-secrets`, never in this file.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oil-gas-semantic
+  labels:
+    app: oil-gas-semantic
+spec:
+  replicas: 1 # Stateful by default. Multiple stateful replicas require session affinity.
+  selector:
+    matchLabels:
+      app: oil-gas-semantic
+  strategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: oil-gas-semantic
+    spec:
+      terminationGracePeriodSeconds: 320
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001 # matches Dockerfile `useradd --uid 10001`
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: semantic-mapping
+          image: registry.example.invalid/oil-gas/semantic-mapping-mcp:REPLACE-WITH-IMMUTABLE-TAG # OPERATOR: override via kustomization `images:`
+          imagePullPolicy: Always # see kustomization.yaml: the tag is a required, non-placeholder value
+          ports:
+            - name: mcp
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "8080"
+            - name: SEMANTIC_NORMATIVE_CATALOG
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: SEMANTIC_NORMATIVE_CATALOG
+            - name: MCP_ALLOWED_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: MCP_ALLOWED_HOSTS
+            - name: MCP_ALLOWED_ORIGINS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: MCP_ALLOWED_ORIGINS
+            # `optional: true` keeps the pod starting when a key is absent (the
+            # variable is then simply unset and the service default applies).
+            # Without SEMANTIC_ARTIFACT_BUCKET the tool refuses by configuration (fail-closed).
+            - name: SEMANTIC_ARTIFACT_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: SEMANTIC_ARTIFACT_BUCKET
+                  optional: true
+            - name: SEMANTIC_ARTIFACT_PREFIX
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: SEMANTIC_ARTIFACT_PREFIX
+                  optional: true
+            - name: SEMANTIC_ARTIFACT_MAX_BYTES
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: SEMANTIC_ARTIFACT_MAX_BYTES
+                  optional: true
+            - name: SEMANTIC_S3_READ_TIMEOUT
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: SEMANTIC_S3_READ_TIMEOUT
+                  optional: true
+            - name: AWS_ENDPOINT_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: AWS_ENDPOINT_URL
+                  optional: true
+            - name: AWS_DEFAULT_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: AWS_DEFAULT_REGION
+                  optional: true
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: oil-gas-semantic-secrets
+                  key: AWS_ACCESS_KEY_ID
+                  optional: true
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: oil-gas-semantic-secrets
+                  key: AWS_SECRET_ACCESS_KEY
+                  optional: true
+            - name: AWS_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: oil-gas-semantic-secrets
+                  key: AWS_SESSION_TOKEN
+                  optional: true
+            # Both keys are optional here: the service refuses every call when the key of SEMANTIC_CHOICE_API is missing.
+            # Work names, units and hierarchy names of the project are sent to TYPESAFE_BASE_URL or CHAT_BASE_URL.
+            - name: SEMANTIC_CHOICE_API
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: SEMANTIC_CHOICE_API
+                  optional: true
+            - name: CHAT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: oil-gas-semantic-secrets
+                  key: CHAT_API_KEY
+                  optional: true
+            - name: CHAT_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: CHAT_BASE_URL
+                  optional: true
+            - name: CHAT_MODEL
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: CHAT_MODEL
+                  optional: true
+            - name: TYPESAFE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: oil-gas-semantic-secrets
+                  key: TYPESAFE_API_KEY
+                  optional: true
+            - name: TYPESAFE_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: TYPESAFE_BASE_URL
+                  optional: true
+            # Jev model: a non-secret ConfigMap key. Set it explicitly to the pinned `jev-1.13.0`; when the key is absent the code
+            # default is the same pin (semantic_mapping_adapter/config.py). `jev-latest` is a mutable alias: set it only on purpose.
+            - name: JEV_MODEL
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: JEV_MODEL
+                  optional: true
+            - name: JEV_MIN_CONFIDENCE
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: JEV_MIN_CONFIDENCE
+                  optional: true
+            - name: JEV_OPTIONS_PER_CALL
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: JEV_OPTIONS_PER_CALL
+                  optional: true
+            - name: JEV_CONCURRENCY
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: JEV_CONCURRENCY
+                  optional: true
+            - name: JEV_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: JEV_TIMEOUT_SECONDS
+                  optional: true
+            - name: JEV_TOTAL_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: JEV_TOTAL_SECONDS
+                  optional: true
+            - name: MCP_STATELESS_HTTP
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-semantic-config
+                  key: MCP_STATELESS_HTTP
+                  optional: true
+          # Liveness: TCP only — the container listens even when its configuration is incomplete.
+          livenessProbe:
+            tcpSocket:
+              port: mcp
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          startupProbe:
+            tcpSocket:
+              port: mcp
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          # Readiness: MCP-level (initialize + tools/list); a failure removes the pod from the Service.
+          # With strict-session servers keep liveness on TCP and move MCP readiness to the AppFactory health check.
+          readinessProbe:
+            exec:
+              command:
+                - python3
+                - /probe/readiness_probe.py
+                - map_project_graph
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 10
+            successThreshold: 1
+            failureThreshold: 3
+          resources: # mirrors compose limits (2 CPU / 1Gi) with a lower request floor
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true # compose parity (read_only: true)
+            runAsNonRoot: true
+          volumeMounts:
+            - name: readiness-probe
+              mountPath: /probe
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp # writable temp for a read-only rootfs (compose parity: 64m tmpfs)
+            - name: normative-catalog
+              mountPath: /etc/normative-catalog # file: catalog.json
+              readOnly: true
+      volumes:
+        - name: readiness-probe
+          configMap:
+            name: mcp-readiness-probe
+            defaultMode: 0555
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: normative-catalog
+          secret:
+            secretName: oil-gas-normative-catalog

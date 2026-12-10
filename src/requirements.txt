@@ -12,6 +12,8 @@ pymongo==4.6.3  # Pin to <5.0 to avoid Motor import errors
 # conversation. Async so a multi-MB upload never blocks the event loop;
 # pulls in aiobotocore/botocore/boto3 transitively.
 aioboto3>=13.0.0
+# 3.14.0–3.14.3 fail a fully received body when the server closes while reading is paused.
+aiohttp>=3.14.4
 
 # LLM
 openai>=2.15.0
@@ -28,12 +30,7 @@ regex>=2024.4.16
 # numpy==1.26.2
 
 # MCP (Model Context Protocol)
-# Official MCP SDK for connecting to container-use
 mcp[cli]==1.16.0
-
-# Container execution via container-use MCP server
-# Note: container-use CLI must be installed separately:
-# curl -fsSL https://raw.githubusercontent.com/dagger/container-use/main/install.sh | bash
 
 # SSE (Server-Sent Events)
 sse-starlette==1.8.2

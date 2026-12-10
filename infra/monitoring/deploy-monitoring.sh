@@ -1,95 +1,63 @@
 #!/usr/bin/env bash
-# deploy-monitoring.sh — Idempotent script to deploy Prometheus monitoring stack to K3s
-# Deploys: Prometheus, node-exporter, kube-state-metrics
-# Exposes Prometheus on NodePort 30090 so Grafana on 10.0.0.3 can scrape it
-# Safe to run multiple times (helm upgrade --install is idempotent)
 
 set -euo pipefail
 
-# K3s kubeconfig
 export KUBECONFIG="${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
 
+ENVIRONMENT="${ENVIRONMENT:-}"
+DRY_RUN="${DRY_RUN:-false}"
 NAMESPACE="monitoring"
-RELEASE_NAME="kube-prometheus"
 CHART_REPO_NAME="prometheus-community"
 CHART_REPO_URL="https://prometheus-community.github.io/helm-charts"
-PROMETHEUS_PORT=30090
 
-echo "=== Deploying Prometheus Monitoring Stack ==="
+# Alloy scrapes these service names inherited from kube-prometheus-stack.
+KSM_RELEASE="ksm"
+KSM_CHART_VERSION="7.2.0"
+KSM_FULLNAME="kube-prometheus-kube-state-metrics"
+NODE_EXPORTER_RELEASE="node-exporter"
+NODE_EXPORTER_CHART_VERSION="4.52.0"
+NODE_EXPORTER_FULLNAME="kube-prometheus-prometheus-node-exporter"
 
-# 1. Add/update Prometheus Helm repo
-echo "[1/4] Adding Prometheus Helm repo..."
-helm repo add "${CHART_REPO_NAME}" "${CHART_REPO_URL}" 2>/dev/null || true
-helm repo update
+if [ "${ENVIRONMENT}" != "production" ]; then
+  echo "Refusing to run: set ENVIRONMENT=production (got '${ENVIRONMENT}')." >&2
+  echo "Only production's Alloy scrapes kube-state-metrics and node-exporter." >&2
+  exit 1
+fi
 
-# 2. Create namespace if it doesn't exist
-echo "[2/4] Ensuring namespace '${NAMESPACE}' exists..."
-kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
+install_release() {
+  local release="$1" chart="$2" version="$3" fullname="$4"
+  shift 4
+  if [ "${DRY_RUN}" = "true" ]; then
+    helm template "${release}" "${CHART_REPO_NAME}/${chart}" \
+      --namespace "${NAMESPACE}" \
+      --version "${version}" \
+      --set fullnameOverride="${fullname}" "$@"
+  else
+    helm upgrade --install "${release}" "${CHART_REPO_NAME}/${chart}" \
+      --namespace "${NAMESPACE}" \
+      --create-namespace \
+      --version "${version}" \
+      --set fullnameOverride="${fullname}" "$@" \
+      --atomic \
+      --wait \
+      --timeout 5m
+  fi
+}
 
-# 3. Generate values
-echo "[3/4] Generating Helm values..."
-cat > /tmp/prometheus-values.yaml << PROM_EOF
-# Disable components we don't need (Grafana is on separate server)
-grafana:
-  enabled: false
+echo "=== Deploying exporters for Alloy (env=${ENVIRONMENT}, dry_run=${DRY_RUN}) ===" >&2
 
-alertmanager:
-  enabled: false
+echo "[1/3] Adding Prometheus community Helm repo..." >&2
+helm repo add "${CHART_REPO_NAME}" "${CHART_REPO_URL}" >/dev/null 2>&1 || true
+helm repo update "${CHART_REPO_NAME}" >&2
 
-# Prometheus server
-prometheus:
-  prometheusSpec:
-    retention: 15d
-    storageSpec:
-      volumeClaimTemplate:
-        spec:
-          accessModes: ["ReadWriteOnce"]
-          resources:
-            requests:
-              storage: 10Gi
-    resources:
-      requests:
-        cpu: 200m
-        memory: 512Mi
-      limits:
-        cpu: 1000m
-        memory: 2Gi
-  service:
-    type: NodePort
-    nodePort: ${PROMETHEUS_PORT}
+echo "[2/3] ${KSM_RELEASE}: kube-state-metrics ${KSM_CHART_VERSION} as ${KSM_FULLNAME}..." >&2
+install_release "${KSM_RELEASE}" kube-state-metrics "${KSM_CHART_VERSION}" "${KSM_FULLNAME}" --set prometheusScrape=false
 
-# Node exporter — system metrics (CPU, RAM, disk, network)
-nodeExporter:
-  enabled: true
+echo "[3/3] ${NODE_EXPORTER_RELEASE}: prometheus-node-exporter ${NODE_EXPORTER_CHART_VERSION} as ${NODE_EXPORTER_FULLNAME}..." >&2
+install_release "${NODE_EXPORTER_RELEASE}" prometheus-node-exporter "${NODE_EXPORTER_CHART_VERSION}" "${NODE_EXPORTER_FULLNAME}"
 
-# Kube-state-metrics — K8s object metrics (pods, deployments, etc.)
-kubeStateMetrics:
-  enabled: true
-
-# Prometheus Operator
-prometheusOperator:
-  resources:
-    requests:
-      cpu: 100m
-      memory: 128Mi
-    limits:
-      cpu: 500m
-      memory: 512Mi
-PROM_EOF
-
-# 4. Install/upgrade
-echo "[4/4] Installing/upgrading Prometheus stack via Helm..."
-helm upgrade --install "${RELEASE_NAME}" "${CHART_REPO_NAME}/kube-prometheus-stack" \
-  --namespace "${NAMESPACE}" \
-  --values /tmp/prometheus-values.yaml \
-  --wait \
-  --timeout 10m
-
-echo ""
-echo "=== Prometheus monitoring stack deployed ==="
-echo "Prometheus accessible at: http://10.0.0.2:${PROMETHEUS_PORT}"
-echo ""
-echo "Check pods:"
-kubectl -n "${NAMESPACE}" get pods
-echo ""
-echo "Next step: Add Prometheus datasource in Grafana pointing to http://10.0.0.2:${PROMETHEUS_PORT}"
+if [ "${DRY_RUN}" != "true" ]; then
+  echo "" >&2
+  echo "=== Exporters deployed ===" >&2
+  kubectl -n "${NAMESPACE}" get svc "${KSM_FULLNAME}" "${NODE_EXPORTER_FULLNAME}"
+fi

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import uuid
-from typing import Any
+from typing import Any, Sequence
 
 
 class McpToolInsertConflict(Exception):
@@ -162,19 +163,62 @@ async def count_mcp_tools_on_server(
     )
 
 
+def _mcp_doc_tenant_in_owners(doc: dict, owner_ids: set[Any]) -> bool:
+    if "tenant_id" not in doc:
+        return None in owner_ids
+    return doc.get("tenant_id") in owner_ids
+
+
 async def get_mcp_tool_configurations(
     storage: Any,
     *,
     enabled_only: bool = True,
     tenant_id: str | None = None,
+    mcp_server: str | None = None,
+    tenant_ids: Sequence[Any] | None = None,
 ) -> list:
+    if tenant_id is not None and tenant_ids is not None:
+        raise ValueError("tenant_id and tenant_ids are mutually exclusive")
     if hasattr(storage, "get_mcp_tool_configurations"):
-        return await storage.get_mcp_tool_configurations(
-            enabled_only=enabled_only,
-            tenant_id=tenant_id,
-        )
-    docs = await storage.get_tool_configurations(enabled_only=enabled_only, tenant_id=tenant_id)
+        method = storage.get_mcp_tool_configurations
+        kwargs: dict[str, Any] = {"enabled_only": enabled_only}
+        try:
+            params = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if tenant_ids is not None and "tenant_ids" in params:
+            kwargs["tenant_ids"] = tenant_ids
+        else:
+            kwargs["tenant_id"] = tenant_id
+        if "mcp_server" in params:
+            kwargs["mcp_server"] = mcp_server
+            docs = await method(**kwargs)
+        else:
+            docs = await method(**kwargs)
+            if mcp_server is not None:
+                docs = [
+                    d
+                    for d in docs
+                    if str(d.get("mcp_server") or "").strip() == mcp_server
+                ]
+        if tenant_ids is not None and "tenant_ids" not in params:
+            owners = set(tenant_ids)
+            docs = [d for d in docs if _mcp_doc_tenant_in_owners(d, owners)]
+        return docs
+    docs = await storage.get_tool_configurations(
+        enabled_only=enabled_only,
+        tenant_id=None if tenant_ids is not None else tenant_id,
+    )
     out = [d for d in docs if is_mcp_tool_doc(d)]
+    if tenant_ids is not None:
+        owners = set(tenant_ids)
+        out = [d for d in out if _mcp_doc_tenant_in_owners(d, owners)]
+    if mcp_server is not None:
+        out = [
+            d
+            for d in out
+            if str(d.get("mcp_server") or "").strip() == mcp_server
+        ]
     return out
 
 

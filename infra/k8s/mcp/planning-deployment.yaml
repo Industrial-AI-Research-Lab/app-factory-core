@@ -1,0 +1,195 @@
+# Planning MCP (oil & gas field scheduling). Operator steps: docs/mcp/deployment.md (Kubernetes).
+# Secrets live only in Secret `oil-gas-planning-secrets`, never in this file.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oil-gas-planning
+  labels:
+    app: oil-gas-planning
+spec:
+  replicas: 1 # Stateful by default. Multiple stateful replicas require session affinity.
+  selector:
+    matchLabels:
+      app: oil-gas-planning
+  strategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: oil-gas-planning
+    spec:
+      terminationGracePeriodSeconds: 320
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001 # matches Dockerfile `useradd --uid 10001`
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: planning
+          image: registry.example.invalid/oil-gas/planning-mcp:REPLACE-WITH-IMMUTABLE-TAG # OPERATOR: override via kustomization `images:`
+          imagePullPolicy: Always # see kustomization.yaml: the tag is a required, non-placeholder value
+          ports:
+            - name: mcp
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "8080"
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: oil-gas-planning-secrets
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: oil-gas-planning-secrets
+                  key: AWS_SECRET_ACCESS_KEY
+            - name: AWS_ENDPOINT_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: AWS_ENDPOINT_URL
+            - name: AWS_DEFAULT_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: AWS_DEFAULT_REGION
+            - name: PLANNING_CSV_ALLOWED_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: PLANNING_CSV_ALLOWED_HOSTS
+            - name: PLANNING_CSV_ALLOWED_S3_BUCKETS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: PLANNING_CSV_ALLOWED_S3_BUCKETS
+            - name: PLANNING_MAX_CONCURRENT
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: PLANNING_MAX_CONCURRENT
+                  optional: true
+            - name: PLANNING_DEADLINE_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: PLANNING_DEADLINE_SECONDS
+                  optional: true
+            - name: PLANNING_ADMISSION_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: PLANNING_ADMISSION_TIMEOUT_SECONDS
+                  optional: true
+            - name: MCP_ALLOWED_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: MCP_ALLOWED_HOSTS
+            - name: MCP_ALLOWED_ORIGINS
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: MCP_ALLOWED_ORIGINS
+            - name: MCP_STATELESS_HTTP
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: MCP_STATELESS_HTTP
+                  optional: true
+            - name: PLANNING_NORMATIVE_CATALOG
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: PLANNING_NORMATIVE_CATALOG
+            # Result store (schedule files in S3). Absent keys = unset variables = defaults;
+            # without a bucket the file tool refuses and the inline result has no artifact.
+            - name: PLANNING_RESULT_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: PLANNING_RESULT_BUCKET
+                  optional: true
+            - name: PLANNING_RESULT_PREFIX
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: PLANNING_RESULT_PREFIX
+                  optional: true
+            - name: PLANNING_RESULT_MAX_BYTES
+              valueFrom:
+                configMapKeyRef:
+                  name: oil-gas-planning-config
+                  key: PLANNING_RESULT_MAX_BYTES
+                  optional: true
+          # Liveness: TCP only (compose parity: the local healthcheck is a TCP connect, no readiness claim).
+          livenessProbe:
+            tcpSocket:
+              port: mcp
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # Startup: SAMPO import is slow; don't let liveness kill a cold pod.
+          startupProbe:
+            tcpSocket:
+              port: mcp
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 18
+          # Readiness: MCP-level (initialize + tools/list); a failure removes the pod from the Service.
+          readinessProbe:
+            exec:
+              command:
+                - python3
+                - /probe/readiness_probe.py
+                - schedule_project
+                - generate_contractor
+                - schedule_project_file
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 10
+            successThreshold: 1
+            failureThreshold: 3
+          resources: # mirrors compose limits (2 CPU / 2Gi) with a lower request floor
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+          volumeMounts:
+            - name: readiness-probe
+              mountPath: /probe
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp # writable temp for a read-only rootfs
+            - name: normative-catalog
+              mountPath: /etc/normative-catalog # file: catalog.json
+              readOnly: true
+      volumes:
+        - name: readiness-probe
+          configMap:
+            name: mcp-readiness-probe
+            defaultMode: 0555
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: normative-catalog
+          secret:
+            secretName: oil-gas-normative-catalog

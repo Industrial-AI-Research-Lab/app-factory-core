@@ -1,10 +1,23 @@
-"""
-Host CLI utilities for running container-use commands on the host filesystem.
-"""
 from __future__ import annotations
 
 import asyncio
-from typing import Dict, Any, Mapping, Optional
+from typing import Dict, Any, List, Mapping, Optional
+
+
+def redact_cli_args_for_log(cmd: list[str]) -> str:
+    out: List[str] = []
+    i = 0
+    while i < len(cmd):
+        arg = str(cmd[i])
+        if arg == "-e" and i + 1 < len(cmd):
+            value = str(cmd[i + 1])
+            key = value.split("=", 1)[0] if "=" in value else value
+            out.extend(["-e", f"{key}=***"])
+            i += 2
+            continue
+        out.append(arg)
+        i += 1
+    return " ".join(out)
 
 
 async def run_host_cli(
@@ -27,7 +40,12 @@ async def run_host_cli(
     import subprocess
     logger = logging.getLogger(__name__)
     
-    logger.info(f"🔧 run_host_cli: Running {' '.join(cmd)} in {cwd} (timeout={timeout}s)")
+    logger.info(
+        "run_host_cli: Running %s in %s (timeout=%ss)",
+        redact_cli_args_for_log(cmd),
+        cwd,
+        timeout,
+    )
     
     try:
         import os

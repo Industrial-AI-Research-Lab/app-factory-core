@@ -1,0 +1,658 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "type": "table",
+      "title": "Модели: обращения, время ответа, занятость, качество",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "AppFactory-prometheus"
+      },
+      "description": "Разность счётчиков шлюза за выбранный интервал по каждой модели и площадке.",
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "AppFactory-prometheus"
+          },
+          "expr": "sum by (model, provider) ((bifrost_upstream_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} - (bifrost_upstream_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} offset $__range or bifrost_upstream_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} * 0)))",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "AppFactory-prometheus"
+          },
+          "expr": "sum by (model, provider) ((bifrost_upstream_latency_seconds_sum{method!=\"list_models\", virtual_key_name=~\"$vk\"} - (bifrost_upstream_latency_seconds_sum{method!=\"list_models\", virtual_key_name=~\"$vk\"} offset $__range or bifrost_upstream_latency_seconds_sum{method!=\"list_models\", virtual_key_name=~\"$vk\"} * 0))) / sum by (model, provider) ((bifrost_upstream_latency_seconds_count{method!=\"list_models\", virtual_key_name=~\"$vk\"} - (bifrost_upstream_latency_seconds_count{method!=\"list_models\", virtual_key_name=~\"$vk\"} offset $__range or bifrost_upstream_latency_seconds_count{method!=\"list_models\", virtual_key_name=~\"$vk\"} * 0)))",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "AppFactory-prometheus"
+          },
+          "expr": "100 * sum by (model, provider) ((bifrost_upstream_latency_seconds_sum{method!=\"list_models\", virtual_key_name=~\"$vk\"} - (bifrost_upstream_latency_seconds_sum{method!=\"list_models\", virtual_key_name=~\"$vk\"} offset $__range or bifrost_upstream_latency_seconds_sum{method!=\"list_models\", virtual_key_name=~\"$vk\"} * 0))) / $__range_s",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "AppFactory-prometheus"
+          },
+          "expr": "100 * sum by (model, provider) ((bifrost_success_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} - (bifrost_success_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} offset $__range or bifrost_success_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} * 0))) / sum by (model, provider) ((bifrost_upstream_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} - (bifrost_upstream_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} offset $__range or bifrost_upstream_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} * 0)))",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "editorMode": "code"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "model": 0,
+              "provider": 1,
+              "Value #A": 2,
+              "Value #B": 3,
+              "Value #C": 4,
+              "Value #D": 5
+            },
+            "renameByName": {}
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "model"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Модель"
+              },
+              {
+                "id": "custom.width",
+                "value": 460
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "provider"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Площадка"
+              },
+              {
+                "id": "custom.width",
+                "value": 160
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #A"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Обращения"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Среднее время ответа, с"
+              },
+              {
+                "id": "decimals",
+                "value": 3
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #C"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Занятость, %"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #D"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Доля успешных, %"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "sortBy": [
+          {
+            "displayName": "Модель",
+            "desc": false
+          }
+        ],
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "text",
+      "title": "Определения показателей",
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 23
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "Показатели считаются по счётчикам шлюза LLM (Bifrost, `/metrics`) за выбранный интервал панели.\n\n| Показатель | Как считается |\n| --- | --- |\n| Обращения | Число запросов к модели, переданных шлюзом на площадку |\n| Среднее время ответа, с | Суммарное время обслуживания запросов, делённое на их число |\n| Занятость, % | Суммарное время обслуживания запросов, делённое на длину интервала. 100 % — в среднем один запрос постоянно в работе; при параллельных запросах значение больше 100 % |\n| Доля успешных, % | Запросы без ошибки шлюза или площадки, делённые на все запросы |\n\nТаблица показывает точную разность счётчиков между концом и началом интервала. Если шлюз перезапускался внутри интервала, выберите интервал после перезапуска. Запросы списка моделей не учитываются."
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Занятость по моделям, %",
+      "description": "Среднее число запросов в работе у модели, в процентах от одного запроса.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "AppFactory-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "AppFactory-prometheus"
+          },
+          "expr": "100 * sum by (model, provider) (rate(bifrost_upstream_latency_seconds_sum{method!=\"list_models\", virtual_key_name=~\"$vk\"}[$__rate_interval]))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{provider}} · {{model}}",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "max",
+            "mean"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Среднее время ответа по моделям, с",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "AppFactory-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "AppFactory-prometheus"
+          },
+          "expr": "sum by (model, provider) (rate(bifrost_upstream_latency_seconds_sum{method!=\"list_models\", virtual_key_name=~\"$vk\"}[$__rate_interval])) / sum by (model, provider) (rate(bifrost_upstream_latency_seconds_count{method!=\"list_models\", virtual_key_name=~\"$vk\"}[$__rate_interval]))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{provider}} · {{model}}",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "max",
+            "mean"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Обращения по моделям",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "AppFactory-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 15
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "AppFactory-prometheus"
+          },
+          "expr": "sum by (model, provider) (increase(bifrost_upstream_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"}[$__rate_interval]))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{provider}} · {{model}}",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "max",
+            "mean"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Запросы в работе на шлюзе",
+      "description": "Счётчик шлюза не разделён по моделям и ключам: показаны все организации.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "AppFactory-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 8,
+        "y": 15
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "AppFactory-prometheus"
+          },
+          "expr": "sum by (method) (bifrost_active_requests{method!=\"list_models\"})",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{method}}",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "max",
+            "mean"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "table",
+      "title": "Ошибки за интервал",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "AppFactory-prometheus"
+      },
+      "description": "Запросы, которые завершились ошибкой шлюза или площадки, по кодам ответа. Разность счётчиков шлюза за выбранный интервал.",
+      "gridPos": {
+        "h": 8,
+        "w": 10,
+        "x": 14,
+        "y": 15
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "AppFactory-prometheus"
+          },
+          "expr": "sum by (model, provider, status_code) ((bifrost_error_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} - (bifrost_error_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} offset $__range or bifrost_error_requests_total{method!=\"list_models\", virtual_key_name=~\"$vk\"} * 0))) > 0",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "editorMode": "code"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "model": 0,
+              "provider": 1,
+              "status_code": 2,
+              "Value": 3
+            },
+            "renameByName": {}
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": false
+          },
+          "noValue": "Ошибок нет"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "model"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Модель"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "provider"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Площадка"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "status_code"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Код ответа"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Ошибок"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": [
+    "AppFactory",
+    "llm"
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "vk",
+        "label": "Ключ организации",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "AppFactory-prometheus"
+        },
+        "definition": "label_values(bifrost_upstream_requests_total,virtual_key_name)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(bifrost_upstream_requests_total,virtual_key_name)",
+          "refId": "vk"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "regex": ""
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "AppFactory — Модели LLM",
+  "uid": "AppFactory-llm-models",
+  "version": 1
+}

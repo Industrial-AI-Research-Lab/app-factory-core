@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 import json
 
+from utils.project_paths import strip_project_path_prefixes
+
 
 @dataclass(frozen=True)
 class StackDetection:
@@ -128,5 +130,4 @@ def _parse_json(txt: str) -> Optional[Any]:
 
 
 def _norm_path(p: str) -> str:
-    p = (p or "").replace("\\", "/").lstrip("./")
-    return p
+    return strip_project_path_prefixes(p or "")

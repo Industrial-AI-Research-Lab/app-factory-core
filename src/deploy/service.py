@@ -114,7 +114,6 @@ class DeployService:
             project_id=project_id,
             shared_context=shared_context,
             event_emitter=self.event_emitter,
-            container_manager=self.container_manager,
             deploy_slug=deploy_slug,
             target_namespace=target_namespace,
             deploy_spec=deploy_spec,
@@ -162,7 +161,6 @@ class DeployService:
         return await build_and_push_from_artifacts(
             project_id=project_id,
             deployment_id=deployment_id,
-            container_manager=self.container_manager,
             storage=self.storage,
         )
 
@@ -222,7 +220,7 @@ class DeployService:
                 - recoverable: Whether the deployment can be recovered
                 - ingress_host: The deployment URL if available
         """
-        deployments = shared_context.get("deployments", [])
+        deployments = (await shared_context.load_deploy_state())["deployments"]
         if not deployments:
             return {
                 "deployment_id": None,
@@ -386,7 +384,7 @@ class DeployService:
         shared_context: SharedContext,
         deployment_id: str,
     ) -> Dict[str, Any]:
-        deployments = shared_context.get("deployments", []) or []
+        deployments = (await shared_context.load_deploy_state())["deployments"]
         target = next((d for d in deployments if isinstance(d, dict) and d.get("deployment_id") == deployment_id), None)
         if not target:
             raise ValueError("Deployment not found")
@@ -417,7 +415,7 @@ class DeployService:
         shared_context: SharedContext,
         target_deployment_id: str,
     ) -> Dict[str, Any]:
-        deployments = shared_context.get("deployments", []) or []
+        deployments = (await shared_context.load_deploy_state())["deployments"]
         target = next((d for d in deployments if isinstance(d, dict) and d.get("deployment_id") == target_deployment_id), None)
         if not target:
             raise ValueError("Deployment not found")

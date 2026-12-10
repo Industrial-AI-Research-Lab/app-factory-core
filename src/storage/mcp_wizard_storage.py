@@ -78,6 +78,46 @@ async def save_package(storage: Any, document: dict) -> dict:
     return document
 
 
+async def save_package_unless_build_in_flight(storage: Any, document: dict) -> bool:
+    from pymongo.errors import DuplicateKeyError
+
+    from tools.mcp_package_storage import MCP_PACKAGE_DELETE_RESERVATION_FIELD
+    from tools.mcp_zip_build_policy import PACKAGE_BUILD_IN_FLIGHT_STATUSES
+
+    collection = _collection(storage, "mcp_packages")
+    tenant_id = document["tenant_id"]
+    server_id = document["server_id"]
+    identity = {"tenant_id": tenant_id, "server_id": server_id}
+    if isinstance(collection, list):
+        for index, current in enumerate(collection):
+            if all(current.get(key) == value for key, value in identity.items()):
+                if str(current.get("status") or "").strip() in PACKAGE_BUILD_IN_FLIGHT_STATUSES:
+                    return False
+                if current.get(MCP_PACKAGE_DELETE_RESERVATION_FIELD):
+                    return False
+                collection[index] = dict(document)
+                return True
+        collection.append(dict(document))
+        return True
+
+    replaceable = {
+        **identity,
+        "status": {"$nin": list(PACKAGE_BUILD_IN_FLIGHT_STATUSES)},
+        MCP_PACKAGE_DELETE_RESERVATION_FIELD: {"$exists": False},
+    }
+    replaced = await collection.replace_one(replaceable, document, upsert=False)
+    if getattr(replaced, "matched_count", 0):
+        return True
+    existing = await collection.find_one(identity)
+    if existing is not None:
+        return False
+    try:
+        await collection.insert_one(document)
+    except DuplicateKeyError:
+        return False
+    return True
+
+
 async def patch_package(
     storage: Any,
     tenant_id: str,
@@ -109,6 +149,28 @@ async def delete_package(storage: Any, tenant_id: str, server_id: str) -> bool:
     return await _delete_one(
         _collection(storage, "mcp_packages"),
         {"tenant_id": tenant_id, "server_id": server_id},
+    )
+
+
+async def delete_package_if_reservation(
+    storage: Any,
+    tenant_id: str,
+    server_id: str,
+    *,
+    reservation_id: str,
+) -> bool:
+    from tools.mcp_package_storage import MCP_PACKAGE_DELETE_RESERVATION_FIELD
+
+    token = str(reservation_id or "").strip()
+    if not token:
+        return False
+    return await _delete_one(
+        _collection(storage, "mcp_packages"),
+        {
+            "tenant_id": tenant_id,
+            "server_id": server_id,
+            MCP_PACKAGE_DELETE_RESERVATION_FIELD: token,
+        },
     )
 
 

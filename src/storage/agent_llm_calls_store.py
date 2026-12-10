@@ -198,7 +198,10 @@ class AgentLLMCallsStore:
         doc.setdefault("flagged", False)
         created_at = self._coerce_created_at(doc.get("created_at"))
         doc["created_at"] = created_at
-        doc.update(cap_tool_results(doc))
+        # Only an oversized document loses tool-result tails; under the cap the
+        # Inspector must show exactly what the model received.
+        if _doc_body_bytes(doc) > DOC_SOFT_CAP_BYTES:
+            doc.update(cap_tool_results(doc))
         apply_truncation(doc)
         try:
             clean = json.loads(json.dumps(doc, default=str))
@@ -246,6 +249,7 @@ class AgentLLMCallsStore:
             "response.usage": 1,
             "response.stop_reason": 1,
             "response.error": 1,
+            "response.cache": 1,
             "truncated": 1,
             "flagged": 1,
         }
@@ -275,7 +279,7 @@ class AgentLLMCallsStore:
         projection = {"_id": 1, "project_id": 1, "run_id": 1, "task_id": 1, "agent_id": 1,
                       "turn_index": 1, "started_at": 1, "completed_at": 1, "model": 1,
                       "status": 1, "truncated": 1, "response.usage": 1,
-                      "response.stop_reason": 1, "response.error": 1,
+                      "response.stop_reason": 1, "response.error": 1, "response.cache": 1,
                       "response.tool_uses.id": 1, "response.tool_uses.name": 1}
         cursor = self.collection.find(query, projection).sort([("started_at", -1), ("_id", -1)]).limit(limit + 1)
         rows = await cursor.to_list(length=limit + 1)

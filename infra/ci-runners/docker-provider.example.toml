@@ -1,0 +1,11 @@
+runner_image = "REGISTRY/AppFactory-ci-runner@sha256:IMAGE_DIGEST"
+docker_host = "unix:///var/run/docker.sock"
+dind_mode = "none"
+allowed_dind_modes = ["none"]
+
+[resources]
+runner_memory = "4GiB"
+
+[cache]
+enabled = false
+allow_org_shared = false

@@ -1,0 +1,17 @@
+{{- if .Values.backend.dind.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "AppFactory.fullname" . }}-backend-docker
+  annotations:
+    # local-path deletes the data with the claim, and it holds every project's snapshots
+    # and stopped sandboxes: only an operator may remove it.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: {{ .Values.backend.dind.storage.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ .Values.backend.dind.storage.size | quote }}
+{{- end }}

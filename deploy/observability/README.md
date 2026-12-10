@@ -3,8 +3,12 @@
 Loki + Promtail + Grafana for the local stand, from committed config. Run **Actions → Deploy
 Observability (inner cluster) → Run workflow**.
 
-Replaces the three services that currently exist only in the unversioned lab-local `AppFactory-lab`
-compose. Same images (`grafana/loki:2.9.8`, `grafana/promtail:2.9.8`, `grafana/grafana:11.2.0`),
+Replaces the `loki`, `promtail` and `grafana` services of the unversioned lab-local `AppFactory-lab`
+compose. The cutover was made on 2026-09-01: in `lab-local/docker/compose.yaml` those services and
+the volumes `grafana-data`/`loki-data` are commented out and marked `[retired 2026-09-01]`, and the
+running `AppFactory-lab-{loki,promtail,grafana}` containers belong to the `observability` project
+(checked on the stand on 2026-10-29); see [Rollout order](#rollout-order--the-lab-local-cutover-is-required).
+Same images (`grafana/loki:2.9.8`, `grafana/promtail:2.9.8`, `grafana/grafana:11.2.0`),
 same provisioning, same published ports — the stand behaves identically, but the config now lives
 in git and can be rebuilt by re-running the workflow.
 
@@ -56,16 +60,18 @@ neither an input nor the Variable is set.
 
 ## Rollout order — the lab-local cutover is required
 
-Loki/Promtail/Grafana are **still defined in lab-local `compose.yaml`**. If you deploy this and
-leave them there, the next `docker compose up` of the `AppFactory-lab` project will recreate
-duplicates and collide on the names, ports (3000/3100), and the `loki` network alias. So:
+On node20 this was done on 2026-09-01; the steps below are for a new node or a lab-local
+`compose.yaml` restored from a snapshot older than that. Keep the retired blocks commented out:
+while the stand's `compose.yaml` defines `loki`, `promtail` or `grafana`, the next
+`docker compose up` of the `AppFactory-lab` project recreates duplicates that collide on the names,
+ports (3000/3100), and the `loki` network alias.
 
 1. Run **Deploy Observability**. It removes the lab-local-owned `AppFactory-lab-{loki,promtail,grafana}-1`
    containers, then brings the stack up in the `observability` project. Confirm the verify step is
    green.
-2. **Comment the `loki`, `promtail`, and `grafana` service blocks out of lab-local
-   `compose.yaml`** (back the file up first). This is the one manual step on the live stand; it
-   stops the `AppFactory-lab` project from resurrecting them.
+2. If they are still there, **comment the `loki`, `promtail`, and `grafana` service blocks out of
+   lab-local `compose.yaml`** (back the file up first). This is the one manual step on the live
+   stand; it stops the `AppFactory-lab` project from resurrecting them.
 3. Reach the UI: browser to `http://<grafana_bind>:<grafana_port>`, or
    `ssh -L 3000:127.0.0.1:3000 node20` when bound to loopback.
 

@@ -1,0 +1,38 @@
+# kustomize entrypoint for the oil & gas MCP set (planning, semantic-mapping, works-csv). Operator steps: docs/mcp/deployment.md (Kubernetes).
+# Set release image names and digests in the `images:` section below.
+#
+# No `${VAR}` substitution: kustomize does not expand the environment.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: oil-gas-mcp # OPERATOR: target namespace
+resources:
+  - planning-deployment.yaml
+  - planning-service.yaml
+  - semantic-deployment.yaml
+  - semantic-service.yaml
+  - works-csv-deployment.yaml
+  - works-csv-service.yaml
+  - network-policy.yaml
+images: # OPERATOR: real repo and release digest for all three images
+  # Replace placeholders in your deployment copy; their names do not prevent an image from being published with those tags.
+  - name: registry.example.invalid/oil-gas/planning-mcp
+    newName: registry.example.invalid/oil-gas/planning-mcp # REPLACE with real repo
+    newTag: REPLACE-WITH-IMMUTABLE-TAG # For a release, remove newTag and set digest: sha256:<64 hex characters>
+  - name: registry.example.invalid/oil-gas/semantic-mapping-mcp
+    newName: registry.example.invalid/oil-gas/semantic-mapping-mcp # REPLACE with real repo
+    newTag: REPLACE-WITH-IMMUTABLE-TAG # For a release, remove newTag and set digest: sha256:<64 hex characters>
+  - name: registry.example.invalid/oil-gas/works-csv-mcp
+    newName: registry.example.invalid/oil-gas/works-csv-mcp # REPLACE with real repo
+    newTag: REPLACE-WITH-IMMUTABLE-TAG # For a release, remove newTag and set digest: sha256:<64 hex characters>
+configMapGenerator: # readiness probe script for all pods, mounted at /probe
+  - name: mcp-readiness-probe
+    files:
+      - readiness_probe.py
+generatorOptions:
+  disableNameSuffixHash: true # the Deployments refer to the name as it is
+# Component label on all objects. Selectors and pod templates keep it (spec.selector is immutable).
+labels:
+  - pairs:
+      AppFactory-component: oil-gas-mcp
+    includeSelectors: true
+    includeTemplates: true

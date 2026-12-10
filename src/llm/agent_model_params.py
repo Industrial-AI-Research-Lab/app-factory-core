@@ -37,6 +37,16 @@ class ModelConfigResolutionError(RuntimeError):
     """Raised when model capabilities cannot be resolved reliably."""
 
 
+class AmbiguousModelIdError(ModelConfigResolutionError):
+    def __init__(self, model_id: str, candidates: list[str]) -> None:
+        self.model_id = model_id
+        self.candidates = candidates
+        super().__init__(
+            f"Ambiguous model metadata for '{model_id}': it matches "
+            f"{', '.join(candidates)}; use the full model ID"
+        )
+
+
 class AgentModelParamsValidationError(ValueError):
     """Stable validation error returned by agent configuration APIs."""
 
@@ -219,6 +229,10 @@ async def get_model_metadata_from_cache(
         storage = deps.get_storage()
     if not storage:
         return None
+    from llm.catalog_settings import openrouter_catalog_enabled
+
+    if not openrouter_catalog_enabled():
+        return None
     try:
         cache_doc = await storage.db.system_info.find_one({"_id": "models_cache"})
         if not cache_doc:
@@ -249,8 +263,8 @@ async def get_model_metadata_from_cache(
                 len(matches),
             )
             if strict:
-                raise ModelConfigResolutionError(
-                    f"Ambiguous model metadata for '{model_id}'"
+                raise AmbiguousModelIdError(
+                    model_id, sorted(str(model.get("id") or "") for model in matches)
                 )
     except ModelConfigResolutionError:
         raise
@@ -273,13 +287,55 @@ async def resolve_model_config(
     *,
     strict: bool = False,
     require_known: bool = False,
+    connection_catalog: Optional[list[dict[str, Any]]] = None,
 ) -> ModelConfig:
     """Resolve registry configuration enriched with catalog capabilities."""
-    metadata = await get_model_metadata_from_cache(
-        model_id,
-        storage=storage,
-        strict=strict,
-    )
+    if connection_catalog is None or not connection_catalog:
+        metadata = await get_model_metadata_from_cache(model_id, storage=storage, strict=strict)
+    else:
+        matches = [
+            row for row in connection_catalog
+            if row.get("native_model_id") == model_id or row.get("canonical_model_id") == model_id
+        ]
+        if len(matches) > 1:
+            raise ModelConfigResolutionError(f"Ambiguous connection catalog model '{model_id}'")
+        row = matches[0] if matches else None
+        if row:
+            raw_capabilities = row.get("capabilities")
+            if isinstance(raw_capabilities, dict) and raw_capabilities:
+                parameters = [name for name, supported in raw_capabilities.items() if supported is True]
+            elif isinstance(raw_capabilities, (list, tuple)):
+                parameters = list(raw_capabilities)
+            else:
+                parameters = None
+            raw_reasoning = row.get("reasoning")
+            has_reasoning = isinstance(raw_reasoning, dict) and bool(raw_reasoning)
+            if parameters is not None or has_reasoning:
+                metadata = {
+                    "id": row.get("canonical_model_id") or model_id,
+                    "supported_parameters": parameters,
+                    "is_reasoning": bool(parameters and {"reasoning", "reasoning_effort"}.intersection(parameters)),
+                }
+                if has_reasoning:
+                    metadata["reasoning"] = raw_reasoning
+                elif metadata["is_reasoning"]:
+                    cached_metadata = await get_model_metadata_from_cache(
+                        str(row.get("canonical_model_id") or model_id),
+                        storage=storage,
+                        strict=strict,
+                    )
+                    if isinstance(cached_metadata, dict) and isinstance(
+                        cached_metadata.get("reasoning"), dict
+                    ):
+                        metadata["reasoning"] = cached_metadata["reasoning"]
+            else:
+                metadata = await get_model_metadata_from_cache(
+                    str(row.get("canonical_model_id") or model_id),
+                    storage=storage,
+                    strict=strict,
+                )
+        else:
+            metadata = None
     supported_parameters = None
     catalog_reasoning = None
     if metadata is not None:
@@ -440,6 +496,7 @@ async def validate_agent_model_params(
     reasoning_effort: Any,
     storage=None,
     fields_to_validate: Optional[Collection[str]] = None,
+    connection_catalog: Optional[list[dict[str, Any]]] = None,
 ) -> ModelConfig:
     """Resolve and validate the flat agent model contract."""
     normalized_model = model.strip() if isinstance(model, str) else ""
@@ -451,6 +508,7 @@ async def validate_agent_model_params(
         normalized_model,
         storage=storage,
         strict=True,
+        connection_catalog=connection_catalog,
     )
     return validate_model_params_against_config(
         model=normalized_model,

@@ -26,7 +26,7 @@ async def deploy_static_demo_local(
     """Deploy a trivial static app for a project in local dev mode.
 
     This uses the existing DeployHelper + K8sDeployHelper hello-world
-    pipeline but records a DeploymentSummary in SharedContext so that
+    pipeline but records a DeploymentSummary in the deployments collection so that
     /api/projects/{id} can reflect deploy state.
     """
     namespace = target_namespace or "AppFactory-apps"
@@ -280,9 +280,9 @@ async def teardown_deployment_local(
     """Teardown a previously created local static demo deployment.
 
     Local-only helper that deletes the K8s Deployment/Service using
-    K8sDeployHelper and updates SharedContext + deploy events.
+    K8sDeployHelper and updates the deployments collection + deploy events.
     """
-    deployments = shared_context.get("deployments", [])
+    deployments = (await shared_context.load_deploy_state())["deployments"]
     target: Optional[Dict[str, Any]] = None
     for d in deployments:
         if isinstance(d, dict) and d.get("deployment_id") == deployment_id:

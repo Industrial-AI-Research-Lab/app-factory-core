@@ -72,6 +72,48 @@ def _normalize_reasoning_metadata(value: Any) -> Optional[dict[str, Any]]:
     return normalized
 
 
+def model_reasoning_support(model: dict[str, Any]) -> bool | None:
+    capabilities = model.get("capabilities")
+    parameters = (
+        capabilities
+        if isinstance(capabilities, (list, tuple))
+        else model.get("supported_parameters")
+    )
+    if isinstance(model.get("reasoning"), dict) or (
+        isinstance(parameters, (list, tuple))
+        and any(
+            value in REASONING_PARAMETERS
+            for value in parameters
+            if isinstance(value, str)
+        )
+    ):
+        return True
+    if "is_reasoning" in model:
+        explicit = model["is_reasoning"]
+        if explicit is None or isinstance(explicit, bool):
+            return explicit
+    if isinstance(capabilities, dict):
+        values = [capabilities.get(name) for name in REASONING_PARAMETERS]
+        if any(value is True for value in values):
+            return True
+        if any(value is False for value in values):
+            return False
+    if isinstance(model.get("reasoning"), dict):
+        return True
+    parameters = (
+        capabilities
+        if isinstance(capabilities, (list, tuple))
+        else model.get("supported_parameters")
+    )
+    if isinstance(parameters, (list, tuple)):
+        return any(
+            value in REASONING_PARAMETERS
+            for value in parameters
+            if isinstance(value, str)
+        )
+    return None
+
+
 def normalize_model(model: dict[str, Any]) -> dict[str, Any]:
     """Return a catalog model with stable capability and pricing fields."""
     normalized = dict(model)
@@ -82,10 +124,6 @@ def normalize_model(model: dict[str, Any]) -> dict[str, Any]:
         if isinstance(raw_parameters, (list, tuple))
         else []
     )
-    derived_reasoning = bool(
-        REASONING_PARAMETERS.intersection(supported_parameters)
-    ) or isinstance(normalized.get("reasoning"), dict)
-    explicit_reasoning = normalized.get("is_reasoning")
 
     provider = normalized.get("provider")
     if not isinstance(provider, str) or not provider.strip():
@@ -109,7 +147,7 @@ def normalize_model(model: dict[str, Any]) -> dict[str, Any]:
                 and input_price == 0
                 and output_price == 0
             ),
-            "is_reasoning": (explicit_reasoning is True) or derived_reasoning,
+            "is_reasoning": model_reasoning_support(model),
             "supported_parameters": supported_parameters,
         }
     )
@@ -173,10 +211,7 @@ def apply_system_price_limit(
         output_price = model["output_price"]
         if input_price is None or output_price is None:
             continue
-        if (
-            model["is_free"]
-            or (input_price + output_price) / 2 <= max_price_per_million
-        ):
+        if (input_price + output_price) / 2 <= max_price_per_million:
             visible.append(model)
     return visible
 

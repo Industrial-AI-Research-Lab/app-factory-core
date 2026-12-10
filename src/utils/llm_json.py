@@ -8,7 +8,7 @@ from typing import Any
 
 
 class LlmJsonParseError(ValueError):
-    """An LLM response did not contain one complete JSON object."""
+    pass
 
 
 _COMPLETE_JSON_FENCE = re.compile(
@@ -17,11 +17,15 @@ _COMPLETE_JSON_FENCE = re.compile(
 )
 
 
-def parse_llm_json_object(text: Any) -> dict:
-    """Parse a complete JSON object or one complete fenced JSON block.
+def _reject_non_json_constant(_value: str) -> None:
+    raise LlmJsonParseError("LLM response is not valid JSON")
+
+
+def parse_llm_json_value(text: Any) -> Any:
+    """Parse one complete JSON value, optionally enclosed in a Markdown fence.
 
     The parser deliberately does not search prose for JSON fragments: callers
-    receive either the entire model response as an object or a parse error.
+    receive either the entire model response as a JSON value or a parse error.
     """
     if not isinstance(text, str):
         raise LlmJsonParseError("LLM JSON response must be a string")
@@ -32,9 +36,13 @@ def parse_llm_json_object(text: Any) -> dict:
             raise LlmJsonParseError("LLM JSON fence must contain the entire response")
         cleaned = match.group("body").strip()
     try:
-        parsed = json.loads(cleaned)
+        return json.loads(cleaned, parse_constant=_reject_non_json_constant)
     except json.JSONDecodeError as exc:
         raise LlmJsonParseError("LLM response is not valid JSON") from exc
+
+
+def parse_llm_json_object(text: Any) -> dict:
+    parsed = parse_llm_json_value(text)
     if not isinstance(parsed, dict):
         raise LlmJsonParseError("LLM JSON response must be an object")
     return parsed

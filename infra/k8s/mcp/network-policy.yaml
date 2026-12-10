@@ -1,0 +1,107 @@
+# NetworkPolicy for the oil & gas MCP pods (planning, semantic, works-csv). Operator steps: docs/mcp/deployment.md (Kubernetes).
+# CNI must enforce NetworkPolicy, else nothing below has effect. Every address is a placeholder in 192.0.2.0/24
+# (TEST-NET-1, RFC 5737): it matches no real host, so an unfilled rule opens nothing and the pod cannot reach its
+# dependency until the operator replaces it. Ports are the usual defaults; check them against the real endpoints.
+#
+# Ingress: only the AppFactory backend namespace, port 8080. The services have no auth of their own.
+# Egress: once a policy selects a pod for Egress, only the listed destinations are reachable from it.
+#   - DNS: all three pods (kube-dns in kube-system).
+#   - S3: all three (planning and works-csv read sources and write results; semantic writes the graph and the table).
+#   - CSV sources: planning and works-csv fetch https:// CSVs from their allow-listed hosts (PLANNING_CSV_ALLOWED_HOSTS,
+#     WORKS_CSV_ALLOWED_HOSTS). IP rules cannot name a host: add one ipBlock per host, or use an FQDN-aware CNI policy.
+#   - Jev (api.typesafe.ai) or the chat gateway of CHAT_BASE_URL: semantic, always. Same limit: an FQDN-aware policy or an egress proxy.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: oil-gas-mcp-ingress
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [oil-gas-planning, oil-gas-semantic, oil-gas-works-csv]}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: AppFactory-backend # OPERATOR: namespace of the AppFactory backend
+      ports:
+        - {protocol: TCP, port: 8080}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: oil-gas-mcp-egress-dns
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [oil-gas-planning, oil-gas-semantic, oil-gas-works-csv]}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns # OPERATOR: adjust if the cluster DNS has other labels
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: oil-gas-planning-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: oil-gas-planning
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.0.2.30/32} # OPERATOR: S3 endpoint (AWS_ENDPOINT_URL host; MinIO often uses 9000)
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock: {cidr: 192.0.2.40/32} # OPERATOR: one ipBlock per host in PLANNING_CSV_ALLOWED_HOSTS
+      ports:
+        - {protocol: TCP, port: 443}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: oil-gas-semantic-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: oil-gas-semantic
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.0.2.30/32} # OPERATOR: S3 endpoint (SEMANTIC_ARTIFACT_BUCKET)
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock: {cidr: 192.0.2.50/32} # OPERATOR: choice gateway or egress proxy (CHAT_BASE_URL / Jev proxy; use an FQDN CNI rule for dynamic cloud IPs)
+      ports:
+        - {protocol: TCP, port: 443}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: oil-gas-works-csv-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: oil-gas-works-csv
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.0.2.30/32} # OPERATOR: S3 endpoint (S3_RESULT_BUCKET and WORKS_CSV_ALLOWED_S3_BUCKETS)
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock: {cidr: 192.0.2.40/32} # OPERATOR: one ipBlock per host in WORKS_CSV_ALLOWED_HOSTS
+      ports:
+        - {protocol: TCP, port: 443}

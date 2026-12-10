@@ -1,0 +1,21 @@
+# Ports dind publishes for sandboxes and MCP servers must stay unreachable from
+# other pods. The policy can't see traffic inside the pod, so dockerd also binds
+# loopback only: sandboxes on docker0 would otherwise reach 172.17.0.1:2375.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "AppFactory.fullname" . }}-backend
+  labels:
+    app.kubernetes.io/name: AppFactory-backend
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: AppFactory-backend
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8000

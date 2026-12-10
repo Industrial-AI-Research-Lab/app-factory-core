@@ -17,9 +17,16 @@ spec:
         - name: bifrost
           image: maximhq/bifrost:${BIFROST_TAG}
           imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              memory: 384Mi
+            limits:
+              memory: 1Gi
           env:
             - name: BIFROST_ALLOWED_ORIGINS
               value: "${BIFROST_ALLOWED_ORIGINS}"
+            - name: GOMEMLIMIT
+              value: "700MiB"
           ports:
             - containerPort: 8080
           volumeMounts:

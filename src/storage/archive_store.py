@@ -17,15 +17,20 @@ update/overwrite path; a "new version" of anything is a new ref.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
 import mimetypes
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Callable, Dict, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
+
+from storage.archive_json_lines import json_lines
+from storage.shared_s3_client import shared_s3_client
 
 logger = logging.getLogger(__name__)
 
@@ -58,18 +63,21 @@ _COMPACT_SIGNAL_KEYS = (
     "stderr",
     "error_type",
     "outcome_unknown",
+    "spend_recording",
+    "output_schema_check_skipped",
 )
 # Loud-fail already owns status=error; copying success status/exit_code would
 # erase the archive failure and let the gate COMPLETE. Only infra labels move.
 _LOUD_FAIL_SIGNAL_KEYS = (
     "error_type",
     "outcome_unknown",
+    "spend_recording",
     "stderr",
 )
 
 
 def _copy_capped_signal_fields(
-    src: Dict[str, Any], dest: Dict[str, Any], keys: tuple
+    src: Dict[str, Any], dest: Dict[str, Any], keys: tuple, where: str = "in archive"
 ) -> None:
     for k in keys:
         v = src.get(k)
@@ -80,12 +88,26 @@ def _copy_capped_signal_fields(
             continue
         s = v if isinstance(v, str) else str(v)
         if len(s) > _SIGNAL_SNIPPET_MAX:
-            s = s[:_SIGNAL_SNIPPET_MAX] + " ...[truncated; full output in archive]"
+            s = s[:_SIGNAL_SNIPPET_MAX] + f" ...[truncated; full output {where}]"
         dest[k] = s
 
 
-def _apply_compact_signal_fields(src: Dict[str, Any], dest: Dict[str, Any]) -> None:
-    _copy_capped_signal_fields(src, dest, _COMPACT_SIGNAL_KEYS)
+def apply_compact_signal_fields(
+    src: Dict[str, Any], dest: Dict[str, Any], *, where: str = "in archive"
+) -> None:
+    _copy_capped_signal_fields(src, dest, _COMPACT_SIGNAL_KEYS, where)
+    # An MCP server can report failure only in its structured content, which
+    # arrives as `data`; the tool-status classifier reads it there.
+    nested = src.get("data")
+    if isinstance(nested, dict):
+        signals = {
+            key: value
+            for key in ("status", "isError")
+            if isinstance((value := nested.get(key)), (str, bool))
+            and (not isinstance(value, str) or len(value) <= _SIGNAL_SNIPPET_MAX)
+        }
+        if signals:
+            dest["data"] = signals
 
 
 def _apply_loud_fail_signal_fields(src: Dict[str, Any], dest: Dict[str, Any]) -> None:
@@ -102,6 +124,20 @@ _PREVIEW_TAIL_BYTES = 2048
 # prefix operations (delete_prefix, lifecycle rules) cover both without knowing
 # about representations.
 _NORMALIZED_KEY_SUFFIX = ".norm"
+
+# Same key prefix as raw so tenant delete_prefix covers the clean copy too.
+_DATA_COPY_KEY_INFIX = ".data"
+# Strong refs until done — an orphan create_task can be GC'd mid-PUT.
+_DATA_COPY_TASKS: set[asyncio.Task] = set()
+# ContextVar, not an instance field: one ArchiveStore is shared across concurrent spills.
+_deferred_data_copy_job: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "archive_deferred_data_copy_job", default=None
+)
+# Per-spill measure for the dispatcher's reclaim gate; ContextVar because one
+# ArchiveStore is shared across concurrent spills (same reason as the deferred data-copy job).
+_last_spill_measure_bytes: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar(
+    "archive_last_spill_measure_bytes", default=None
+)
 
 # A field is the "bulk" of a result when it carries at least half the bytes —
 # then its own lines (text) or items (list→NDJSON) are what grep should see,
@@ -143,6 +179,75 @@ def _result_bytes(result: Dict[str, Any]) -> Tuple[bytes, int]:
     return data, len(data)
 
 
+def clean_data_copy_plan(data: Any) -> Optional[Tuple[Any, str, str, str]]:
+    """``(payload, format, content_type, extension)``, or None when there is nothing to copy.
+
+    The MCP SDK wraps a non-object structured result as ``{"result": value}``, so
+    only that shape is unwrapped; a dict under ``"result"`` may be the tool's own data.
+    """
+    if not isinstance(data, (dict, list)):
+        return None
+    if isinstance(data, dict) and data.get("type") == "FeatureCollection":
+        return data, "geojson", "application/geo+json", ".geojson"
+    if (
+        isinstance(data, dict)
+        and len(data) == 1
+        and "result" in data
+        and not isinstance(data["result"], dict)
+    ):
+        return data["result"], "json", "application/json", ".json"
+    return data, "json", "application/json", ".json"
+
+
+def json_bytes(payload: Any) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8", errors="replace")
+
+
+def _data_copy_object_key(raw_object_key: str, extension: str) -> str:
+    return f"{raw_object_key}{_DATA_COPY_KEY_INFIX}{extension}"
+
+
+def _schedule_data_copy_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _DATA_COPY_TASKS.add(task)
+
+    def _done(t: asyncio.Task) -> None:
+        _DATA_COPY_TASKS.discard(t)
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:
+            logger.error("[ARCHIVE] data_copy background task crashed: %s", exc)
+
+    task.add_done_callback(_done)
+    return task
+
+
+def take_deferred_data_copy_job() -> Optional[Dict[str, Any]]:
+    job = _deferred_data_copy_job.get()
+    _deferred_data_copy_job.set(None)
+    return job
+
+
+def take_last_spill_measure_bytes() -> Optional[int]:
+    size = _last_spill_measure_bytes.get()
+    _last_spill_measure_bytes.set(None)
+    return size
+
+
+_JSON_CONTAINER_START = re.compile(r"\s*[\[{]")
+
+
+def _json_text_lines(text: str) -> Optional[List[bytes]]:
+    """json_paths lines of a JSON object or array held as text; None for any other text."""
+    if not _JSON_CONTAINER_START.match(text):
+        return None
+    try:
+        return json_lines(json.loads(text), _MATCH_TEXT_MAX_CHARS)
+    except (ValueError, RecursionError):
+        return None
+
+
 def _normalize_representation(
     result: Dict[str, Any], raw_size: int
 ) -> Tuple[bytes, str, str, Optional[str]]:
@@ -155,23 +260,21 @@ def _normalize_representation(
 
     - a string field carrying ≥half the bytes (file read, command stdout) →
       that text VERBATIM, so grep hits the code/log line, not a JSON escape;
+      when that text is a JSON object or array (an MCP tool answering in
+      JSON) → json_paths lines (archive_json_lines), each short enough for
+      archive_query to return whole unless it holds one long string;
     - a list field carrying ≥half the bytes (FeatureCollection.features) →
       NDJSON, one item per line, meta line first — a match line is one
       complete, self-contained item;
     - otherwise → pretty-printed JSON, one key per line.
     """
-    # Rank by ENCODED bytes — the unit the dominance test below uses. Ranking
-    # by len() chars let a byte-dominant Cyrillic field (2-3 B/char) lose the
-    # shortlist to a longer-looking ASCII one and fall through to pretty_json
-    # untested.
-    best_field, best_encoded = None, b""
-    for k, v in result.items():
-        if isinstance(v, str):
-            encoded = v.encode("utf-8", errors="replace")
-            if len(encoded) > len(best_encoded):
-                best_field, best_encoded = k, encoded
-    if best_field is not None and len(best_encoded) >= raw_size * _DOMINANCE_RATIO:
-        return best_encoded, "text", "text/plain; charset=utf-8", best_field
+    best_field = dominant_text_field(result, raw_size)
+    if best_field is not None:
+        text = result[best_field]
+        lines = _json_text_lines(text)
+        if lines is not None:
+            return b"\n".join(lines), "json_paths", "application/x-ndjson", best_field
+        return text.encode("utf-8", errors="replace"), "text", "text/plain; charset=utf-8", best_field
 
     for k, v in result.items():
         if isinstance(v, list) and v:
@@ -190,7 +293,23 @@ def _normalize_representation(
     return pretty.encode("utf-8", errors="replace"), "pretty_json", "application/json", None
 
 
-def _head_tail_preview(data: bytes, size: int) -> str:
+def dominant_text_field(result: Dict[str, Any], size: int) -> Optional[str]:
+    """The string field carrying at least half of ``size`` encoded bytes, if any."""
+    # Rank by ENCODED bytes — the unit the dominance test uses. Ranking by len()
+    # chars let a byte-dominant Cyrillic field (2-3 B/char) lose the shortlist to
+    # a longer-looking ASCII one and fall through to pretty_json untested.
+    best_field, best_size = None, 0
+    for k, v in result.items():
+        if isinstance(v, str):
+            field_size = len(v.encode("utf-8", errors="replace"))
+            if field_size > best_size:
+                best_field, best_size = k, field_size
+    if best_field is not None and best_size >= size * _DOMINANCE_RATIO:
+        return best_field
+    return None
+
+
+def head_tail_preview(data: bytes, size: int, *, where: str = "archived") -> str:
     """A head+tail glimpse of the archived bytes, so the agent can usually act on a
     spilled result — read the error at the end of a failed build log — without
     fetching the whole thing back (real retrieval comes in a later change). Only
@@ -199,9 +318,15 @@ def _head_tail_preview(data: bytes, size: int) -> str:
     boundary rather than raising."""
     if size <= _PREVIEW_HEAD_BYTES + _PREVIEW_TAIL_BYTES:
         return data.decode("utf-8", errors="replace")
-    head = data[:_PREVIEW_HEAD_BYTES].decode("utf-8", errors="replace")
-    tail = data[-_PREVIEW_TAIL_BYTES:].decode("utf-8", errors="replace")
-    return f"{head}\n...[middle elided — full {size} bytes archived]...\n{tail}"
+    return joined_preview(data[:_PREVIEW_HEAD_BYTES], data[-_PREVIEW_TAIL_BYTES:], size, where=where)
+
+
+def joined_preview(head: bytes, tail: bytes, size: int, *, where: str) -> str:
+    return (
+        f"{head.decode('utf-8', errors='replace')}\n"
+        f"...[middle elided — full {size} bytes {where}]...\n"
+        f"{tail.decode('utf-8', errors='replace')}"
+    )
 
 
 def _guess_file_content_type(path: str) -> str:
@@ -272,6 +397,7 @@ class ArchiveStore:
         db=None,
         *,
         endpoint: Optional[str] = None,
+        public_endpoint: Optional[str] = None,
         region: Optional[str] = None,
         bucket: Optional[str] = None,
         access_key: Optional[str] = None,
@@ -281,6 +407,7 @@ class ArchiveStore:
     ):
         self.db = db
         self.endpoint = endpoint
+        self.public_endpoint = (public_endpoint or "").strip() or None
         self.region = region
         self.bucket = bucket
         self._access_key = access_key
@@ -314,6 +441,7 @@ class ArchiveStore:
         return cls(
             db,
             endpoint=os.getenv("ARCHIVE_S3_ENDPOINT") or None,
+            public_endpoint=os.getenv("ARCHIVE_S3_PUBLIC_ENDPOINT"),
             region=os.getenv("ARCHIVE_S3_REGION") or None,
             bucket=os.getenv("ARCHIVE_S3_BUCKET") or None,
             access_key=os.getenv("ARCHIVE_S3_ACCESS_KEY") or None,
@@ -333,15 +461,9 @@ class ArchiveStore:
         return self._refs_collection
 
     async def resolve_threshold_bytes(self, tenant_id: Optional[str]) -> int:
-        """The effective spill threshold for a tenant: its own Settings value when
-        set to a positive int, otherwise this store's env/default floor.
-
-        A tenant without its own value, a store with no settings source, an
-        unreadable store, or a malformed stored value all resolve to the floor —
-        never to something that would spill everything (a non-positive threshold)
-        or nothing. bool is rejected explicitly: it is an int subclass, so True
-        would otherwise read as a 1-byte threshold. Read at most once per tenant
-        per TTL window; a transient read error is not cached, so it retries."""
+        """Cached per tenant for the TTL; a failed read is not cached. Anything but a positive
+        int falls back to the floor, so a bad value never spills everything; bool is rejected,
+        as True would read as a 1-byte threshold."""
         if not tenant_id or tenant_id in ("__root__", "__default__"):
             return self.threshold_bytes
         now = time.monotonic()
@@ -378,6 +500,7 @@ class ArchiveStore:
         agent_id: Optional[str] = None,
         tenant_id: Optional[str] = None,
         tool_call_id: Optional[str] = None,
+        defer_data_copy: bool = False,
     ) -> Any:
         """Return `result` unchanged if within threshold; otherwise stash it in
         object storage and return a small placeholder ref.
@@ -390,6 +513,7 @@ class ArchiveStore:
             return result
 
         data, size = _result_bytes(result)
+        _last_spill_measure_bytes.set(size)
         if size <= await self.resolve_threshold_bytes(tenant_id):
             return result
 
@@ -437,33 +561,10 @@ class ArchiveStore:
         representations: Dict[str, Any] = {
             "raw": {"object_key": object_key, "content_type": content_type, "size_bytes": size},
         }
-        norm_data, norm_kind, norm_ctype, norm_field = _normalize_representation(result, size)
-        norm_key = object_key + _NORMALIZED_KEY_SUFFIX
-        try:
-            await self._put_blob_checked(norm_key, norm_data, norm_ctype)
-            representations["normalized"] = {
-                "object_key": norm_key,
-                "content_type": norm_ctype,
-                "size_bytes": len(norm_data),
-                "kind": norm_kind,
-                "source_field": norm_field,
-            }
-            # A "text" twin is ONE field verbatim — every other field of the
-            # result is unsearchable via archive_query. Recording their names is
-            # what lets the query answer say "0 matches in stderr; stdout was
-            # not searched" instead of a false "not present". ndjson keeps the
-            # rest in its meta line and pretty_json is the whole result, so
-            # only text omits anything.
-            if norm_kind == "text":
-                omitted = [k for k in result if k != norm_field]
-                if omitted:
-                    representations["normalized"]["omitted_fields"] = omitted
-        except Exception as exc:
-            logger.warning(
-                "[ARCHIVE] normalized representation put failed for %s: %s — raw only", ref_id, exc
-            )
+        await self._put_normalized_twin(result, size, object_key, ref_id, representations)
 
-        preview = _head_tail_preview(data, size)
+        preview = head_tail_preview(data, size)
+        created_at = datetime.now(timezone.utc)
         persisted = await self._write_ref({
             "_id": ref_id,
             # Scoping key for later retrieval: without it, finding a tenant's
@@ -491,7 +592,7 @@ class ArchiveStore:
                 "tool_id": tool_id,
             },
             "representations": representations,
-            "created_at": datetime.now(timezone.utc),
+            "created_at": created_at,
         })
 
         logger.info(
@@ -533,18 +634,261 @@ class ArchiveStore:
                 ),
                 "preview": preview,
             }
-        _apply_compact_signal_fields(result, placeholder)
-        nested = result.get("data")
-        if isinstance(nested, dict):
-            signals = {
-                key: value
-                for key in ("status", "isError")
-                if isinstance((value := nested.get(key)), (str, bool))
-                and (not isinstance(value, str) or len(value) <= _SIGNAL_SNIPPET_MAX)
-            }
-            if signals:
-                placeholder["data"] = signals
+        apply_compact_signal_fields(result, placeholder)
+        if persisted:
+            self._queue_clean_data_copy(
+                result.get("data"),
+                ref_id=ref_id,
+                object_key=object_key,
+                tool_id=tool_id,
+                created_at=created_at,
+                project_id=project_id,
+                run_id=run_id,
+                defer=defer_data_copy,
+            )
         return placeholder
+
+    async def _put_normalized_twin(
+        self,
+        result: Dict[str, Any],
+        size: int,
+        object_key: str,
+        ref_id: str,
+        representations: Dict[str, Any],
+    ) -> None:
+        norm_key = object_key + _NORMALIZED_KEY_SUFFIX
+        try:
+            norm_data, norm_kind, norm_ctype, norm_field = _normalize_representation(result, size)
+            await self._put_blob_checked(norm_key, norm_data, norm_ctype)
+            representations["normalized"] = {
+                "object_key": norm_key,
+                "content_type": norm_ctype,
+                "size_bytes": len(norm_data),
+                "kind": norm_kind,
+                "source_field": norm_field,
+            }
+            # A "text" or "json_paths" twin is ONE field — every other field of
+            # the result is unsearchable via archive_query. Recording their names
+            # is what lets the query answer say "0 matches in stderr; stdout was
+            # not searched" instead of a false "not present". ndjson keeps the
+            # rest in its meta line and pretty_json is the whole result, so
+            # they omit nothing.
+            if norm_kind in ("text", "json_paths"):
+                omitted = [k for k in result if k != norm_field]
+                if omitted:
+                    representations["normalized"]["omitted_fields"] = omitted
+        except Exception as exc:
+            logger.warning(
+                "[ARCHIVE] normalized representation failed for %s: %r — raw only", ref_id, exc
+            )
+
+    def _queue_clean_data_copy(
+        self,
+        data: Any,
+        *,
+        ref_id: str,
+        object_key: str,
+        tool_id: Optional[str],
+        created_at: datetime,
+        project_id: Optional[str],
+        run_id: Optional[str],
+        defer: bool,
+    ) -> None:
+        plan = clean_data_copy_plan(data)
+        if plan is None:
+            return
+        payload, fmt, ctype, extension = plan
+        job = {
+            "payload": payload,
+            "ref_id": ref_id,
+            "object_key": object_key,
+            "tool_id": tool_id,
+            "created_at": created_at,
+            "project_id": project_id,
+            "run_id": run_id,
+            "fmt": fmt,
+            "content_type": ctype,
+            "extension": extension,
+        }
+        if defer:
+            _deferred_data_copy_job.set(job)
+            return
+        self.schedule_clean_data_copy_job(job)
+
+    def schedule_clean_data_copy_job(self, job: Dict[str, Any]) -> asyncio.Task:
+        return _schedule_data_copy_task(
+            self._write_clean_data_copy(
+                job["payload"],
+                ref_id=job["ref_id"],
+                object_key=job["object_key"],
+                tool_id=job["tool_id"],
+                created_at=job["created_at"],
+                project_id=job.get("project_id"),
+                run_id=job.get("run_id"),
+                fmt=job["fmt"],
+                content_type=job["content_type"],
+                extension=job["extension"],
+            )
+        )
+
+    async def _write_clean_data_copy(
+        self,
+        payload: Any,
+        *,
+        ref_id: str,
+        object_key: str,
+        tool_id: Optional[str],
+        created_at: datetime,
+        project_id: Optional[str],
+        run_id: Optional[str],
+        fmt: str,
+        content_type: str,
+        extension: str,
+    ) -> None:
+        from api.routes.archive_download import data_copy_disposition
+
+        copy_key = _data_copy_object_key(object_key, extension)
+        try:
+            body = json_bytes(payload)
+            disposition = data_copy_disposition(
+                {"tool_id": tool_id, "created_at": created_at, "_id": ref_id},
+                extension,
+            )
+            await self._put_blob_checked(
+                copy_key, body, content_type, content_disposition=disposition
+            )
+            data_copy = {
+                "format": fmt,
+                "content_type": content_type,
+                "size_bytes": len(body),
+                "object_key": copy_key,
+            }
+            marked = await self._mark_data_copy(ref_id, data_copy)
+            if marked:
+                logger.info(
+                    "[ARCHIVE] data_copy written ref=%s tool=%s format=%s bytes=%d",
+                    ref_id, tool_id, fmt, len(body),
+                )
+                await self._emit_data_copy_ready(
+                    project_id=project_id,
+                    run_id=run_id,
+                    ref_id=ref_id,
+                    data_copy=data_copy,
+                )
+            else:
+                logger.warning(
+                    "[ARCHIVE] data_copy blob ok but mark failed ref=%s tool=%s",
+                    ref_id, tool_id,
+                )
+        except Exception as exc:
+            logger.error(
+                "[ARCHIVE] data_copy failed ref=%s tool=%s: %s",
+                ref_id, tool_id, exc,
+            )
+
+    async def _mark_data_copy(self, ref_id: str, data_copy: Dict[str, Any]) -> bool:
+        if self.refs is None or not ref_id:
+            return False
+        try:
+            result = await self.refs.update_one(
+                {"_id": ref_id}, {"$set": {"data_copy": data_copy}}
+            )
+            return bool(getattr(result, "matched_count", 0))
+        except Exception as exc:
+            logger.warning("[ARCHIVE] data_copy mark failed for %s: %s", ref_id, exc)
+            return False
+
+    async def _emit_data_copy_ready(
+        self,
+        *,
+        project_id: Optional[str],
+        run_id: Optional[str],
+        ref_id: str,
+        data_copy: Dict[str, Any],
+    ) -> None:
+        # Background PUT has no agent handle; the process-wide emitter is the
+        # same sink archive.created already uses from the dispatcher.
+        if not project_id or not ref_id:
+            return
+        emitter = getattr(self, "event_emitter", None)
+        if emitter is None:
+            try:
+                from api.deps import get_event_emitter
+
+                emitter = get_event_emitter()
+            except Exception:
+                emitter = None
+        if emitter is None:
+            return
+        public = {
+            k: data_copy[k]
+            for k in ("format", "content_type", "size_bytes")
+            if data_copy.get(k) is not None
+        }
+        try:
+            await emitter.emit(
+                "archive.data_copy_ready",
+                run_id,
+                {
+                    "project_id": project_id,
+                    "ref_id": ref_id,
+                    "data_copy": public,
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "[ARCHIVE] archive.data_copy_ready emit failed for %s: %s",
+                ref_id, exc,
+            )
+
+    async def write_clean_data_copy_from_raw(
+        self,
+        record: Dict[str, Any],
+        raw_bytes: bytes,
+    ) -> Optional[Dict[str, Any]]:
+        if isinstance(record.get("data_copy"), dict) and record["data_copy"].get("object_key"):
+            return record["data_copy"]
+        try:
+            wrapper = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            logger.warning(
+                "[ARCHIVE] data_copy backfill: cannot parse raw for %s: %s",
+                record.get("_id"), exc,
+            )
+            return None
+        if not isinstance(wrapper, dict):
+            return None
+        plan = clean_data_copy_plan(wrapper.get("data"))
+        if plan is None:
+            return None
+        payload, fmt, ctype, extension = plan
+        ref_id = record.get("_id")
+        object_key = record.get("object_key")
+        if not ref_id or not object_key:
+            return None
+        body = json_bytes(payload)
+        copy_key = _data_copy_object_key(object_key, extension)
+        from api.routes.archive_download import data_copy_disposition
+
+        disposition = data_copy_disposition(record, extension)
+        await self._put_blob_checked(
+            copy_key, body, ctype, content_disposition=disposition
+        )
+        data_copy = {
+            "format": fmt,
+            "content_type": ctype,
+            "size_bytes": len(body),
+            "object_key": copy_key,
+        }
+        if not await self._mark_data_copy(ref_id, data_copy):
+            return None
+        await self._emit_data_copy_ready(
+            project_id=record.get("project_id"),
+            run_id=record.get("run_id"),
+            ref_id=ref_id,
+            data_copy=data_copy,
+        )
+        return data_copy
 
     async def spill_file(
         self,
@@ -604,7 +948,7 @@ class ArchiveStore:
             "created_at": datetime.now(timezone.utc),
         }
         if not _looks_binary(content[:_PREVIEW_HEAD_BYTES]):
-            record["preview"] = _head_tail_preview(content, size)
+            record["preview"] = head_tail_preview(content, size)
         persisted = await self._write_ref(record)
         if not persisted:
             # Blob is in the bucket but unaddressable; a lifecycle rule reclaims
@@ -698,30 +1042,48 @@ class ArchiveStore:
                 continuation = listing.get("NextContinuationToken")
         return (deleted, failed)
 
-    async def _put_blob(self, key: str, data: bytes, content_type: str) -> None:
-        """PUT bytes to the bucket. Overridable seam for tests; lazy-imports aioboto3."""
-        import aioboto3
-        from botocore.config import Config
+    async def _put_blob(
+        self,
+        key: str,
+        data: bytes,
+        content_type: str,
+        *,
+        content_disposition: Optional[str] = None,
+    ) -> None:
+        """Overridable seam for tests."""
+        s3 = await self._shared_s3_client()
+        params: Dict[str, Any] = {
+            "Bucket": self.bucket,
+            "Key": key,
+            "Body": data,
+            "ContentType": content_type,
+        }
+        if content_disposition:
+            params["ContentDisposition"] = content_disposition
+        await s3.put_object(**params)
 
-        session = aioboto3.Session()
-        async with session.client(
-            "s3",
-            endpoint_url=self.endpoint,
-            region_name=self.region,
-            aws_access_key_id=self._access_key,
-            aws_secret_access_key=self._secret_key,
-            config=Config(s3={"addressing_style": self.addressing_style}),
-        ) as s3:
-            await s3.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
-
-    async def _put_blob_checked(self, key: str, data: bytes, content_type: str) -> None:
+    async def _put_blob_checked(
+        self,
+        key: str,
+        data: bytes,
+        content_type: str,
+        *,
+        content_disposition: Optional[str] = None,
+    ) -> None:
         """When the connection drops after the body is sent, aiohttp re-sends the PUT with the
         drained body: storage keeps the first copy and answers the re-send with 400 InvalidArgument.
         A HEAD that fails or times out is taken as storage being down, so nothing is re-uploaded."""
         for attempt in (1, 2):
             started = time.monotonic()
             try:
-                await self._put_blob(key, data, content_type)
+                # Omit the kwarg when unused so monkeypatched seams that only
+                # take (key, data, content_type) keep working.
+                if content_disposition is not None:
+                    await self._put_blob(
+                        key, data, content_type, content_disposition=content_disposition
+                    )
+                else:
+                    await self._put_blob(key, data, content_type)
             except Exception as exc:
                 put_error = exc
             else:
@@ -801,20 +1163,36 @@ class ArchiveStore:
         return _prepend(first, chunks)
 
     async def presign_get(
-        self, object_key: str, ttl_seconds: int, *, content_disposition: Optional[str] = None
+        self,
+        object_key: str,
+        ttl_seconds: int,
+        *,
+        content_disposition: Optional[str] = None,
+        public: bool = False,
     ) -> str:
         """Mint a short-TTL presigned GET for one object. Local SigV4 — no bytes move.
 
         ``content_disposition`` is signed in as ``response-content-disposition``:
-        the storage answers with it instead of the object's own headers (objects
-        are written without one), so a browser saves the file under that name."""
-        return await self._presign(object_key, int(ttl_seconds), content_disposition)
+        the storage answers with it instead of the object's own headers (only clean
+        data copies are written with one), so a browser saves the file under that name.
+        ``public=True`` signs for ``ARCHIVE_S3_PUBLIC_ENDPOINT``, the address agents,
+        sandboxes and external MCPs reach the storage by; browser routes keep the
+        default, the backend's own address."""
+        return await self._presign(object_key, int(ttl_seconds), content_disposition, public=public)
 
     async def presign_put(
-        self, object_key: str, ttl_seconds: int, *, content_type: str, metadata: Dict[str, str]
+        self,
+        object_key: str,
+        ttl_seconds: int,
+        *,
+        content_type: str,
+        metadata: Dict[str, str],
+        public: bool = False,
     ) -> str:
         """Mint a scope-bound PUT URL; caller must finalize metadata afterwards."""
-        return await self._presign_put(object_key, int(ttl_seconds), content_type, metadata)
+        return await self._presign_put(
+            object_key, int(ttl_seconds), content_type, metadata, public=public
+        )
 
     async def scan_lines(
         self,
@@ -930,37 +1308,65 @@ class ArchiveStore:
 
     # ---- S3 read seams (overridable in tests; lazy-import aioboto3) ----
 
-    def _s3_client(self):
+    def _s3_client(self, endpoint: Optional[str] = None, *, force_close: bool = True):
         import aioboto3
-        from botocore.config import Config
+        from aiobotocore.config import AioConfig
 
         session = aioboto3.Session()
         return session.client(
             "s3",
-            endpoint_url=self.endpoint,
+            endpoint_url=endpoint or self.endpoint,
             region_name=self.region,
             aws_access_key_id=self._access_key,
             aws_secret_access_key=self._secret_key,
-            config=Config(s3={"addressing_style": self.addressing_style}),
+            # No connection is reused: after a PUT the storage answered before its
+            # body was sent, the connection is left mid-request, and the upload check
+            # that follows would hang on it.
+            config=AioConfig(
+                s3={"addressing_style": self.addressing_style},
+                connector_args={"force_close": True, "keepalive_timeout": None} if force_close else {},
+            ),
+        )
+
+    async def _shared_s3_client(self):
+        return await shared_s3_client(
+            (self.endpoint, self.region, self._access_key, self._secret_key, self.addressing_style),
+            self._s3_client,
         )
 
     async def _head_blob(self, object_key: str) -> Dict[str, Any]:
-        async with self._s3_client() as s3:
-            return await s3.head_object(Bucket=self.bucket, Key=object_key)
+        s3 = await self._shared_s3_client()
+        return await s3.head_object(Bucket=self.bucket, Key=object_key)
 
     async def _presign(
-        self, object_key: str, ttl_seconds: int, content_disposition: Optional[str] = None
+        self,
+        object_key: str,
+        ttl_seconds: int,
+        content_disposition: Optional[str] = None,
+        *,
+        public: bool = False,
     ) -> str:
         params: Dict[str, Any] = {"Bucket": self.bucket, "Key": object_key}
         if content_disposition:
             params["ResponseContentDisposition"] = content_disposition
-        async with self._s3_client() as s3:
+        async with self._presign_client(public) as s3:
             return await s3.generate_presigned_url("get_object", Params=params, ExpiresIn=ttl_seconds)
 
+    # The host is part of the SigV4 signature, so a URL handed to a consumer that
+    # reaches the storage by another address must be signed for that address.
+    def _presign_client(self, public: bool):
+        return self._s3_client(self.public_endpoint if public else None)
+
     async def _presign_put(
-        self, object_key: str, ttl_seconds: int, content_type: str, metadata: Dict[str, str]
+        self,
+        object_key: str,
+        ttl_seconds: int,
+        content_type: str,
+        metadata: Dict[str, str],
+        *,
+        public: bool = False,
     ) -> str:
-        async with self._s3_client() as s3:
+        async with self._presign_client(public) as s3:
             return await s3.generate_presigned_url(
                 "put_object",
                 Params={
@@ -974,7 +1380,10 @@ class ArchiveStore:
 
     async def _get_blob_stream(self, object_key: str):
         """Yield the object's bytes in chunks without ever holding the whole body."""
-        async with self._s3_client() as s3:
+        # Kept alive on purpose: told to close, the storage hangs up right after the last
+        # byte while the line scan is paused, and aiohttp can then fail a body it already
+        # has in full. One GET per client, so the PUT hang in _s3_client cannot happen here.
+        async with self._s3_client(force_close=False) as s3:
             resp = await s3.get_object(Bucket=self.bucket, Key=object_key)
             body = resp["Body"]
             iter_chunks = getattr(body, "iter_chunks", None)

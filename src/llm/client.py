@@ -15,6 +15,11 @@ import logging
 import os
 import re
 import time
+import asyncio
+from dataclasses import replace
+from contextvars import ContextVar
+from functools import wraps
+import inspect
 from typing import Any, Callable, Dict, List, Optional
 
 import httpx
@@ -27,14 +32,25 @@ from llm.agent_model_params import (
     resolve_model_config,
     validate_model_params_against_config,
 )
-from llm.errors import ContextOverflowError, context_overflow_from_bad_request
+from llm.errors import (
+    ContextOverflowError,
+    StructuredOutputRejectedError,
+    context_overflow_from_bad_request,
+)
+from llm.connection_profile import current_connection_profile, route_each_model_call
+from llm.bifrost_endpoint import connection_catalog_source_is_current
+from llm.providers.registry import get_provider_adapter
+from llm.response_cache import cache_outcome
+from llm.tenant_endpoint_policy import tenant_http_client
 from llm.model_config import get_model_registry
+from llm.reasoning_signals import ReasoningTally
 from llm.request_policy import (
     UNSET,
     TemperatureInput,
     resolve_temperature_input,
 )
 from utils.llm_json import parse_llm_json_object
+from utils.phase_output_contract import strict_output_schema_error
 try:
     # Optional import for typing/enum; at runtime tracer handles kind lazily
     from opentelemetry.trace import SpanKind as _SpanKind
@@ -53,6 +69,36 @@ logger = logging.getLogger(__name__)
 _LOG_LLM_CHUNKS = os.getenv("LOG_LLM_CHUNKS", "").lower() == "true"
 
 
+def _log_cache_outcome(model: Any, cache: Optional[Dict[str, Any]]) -> None:
+    if cache is not None:
+        logger.info(
+            "[LLM_CACHE] model=%s hit=%s hit_type=%s cache_id=%s — gateway cache verdict",
+            model, cache["hit"], cache["hit_type"], cache["cache_id"],
+        )
+
+
+def _borrow_cached_clients(method):
+    if inspect.isasyncgenfunction(method):
+        @wraps(method)
+        async def generator(self, *args, **kwargs):
+            token, borrowed = self._begin_client_borrow()
+            try:
+                async for item in method(self, *args, **kwargs):
+                    yield item
+            finally:
+                await self._end_client_borrow(token, borrowed)
+        return generator
+
+    @wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        token, borrowed = self._begin_client_borrow()
+        try:
+            return await method(self, *args, **kwargs)
+        finally:
+            await self._end_client_borrow(token, borrowed)
+    return wrapper
+
+
 class LLMClient:
     """
     Wrapper for LLM API calls.
@@ -68,6 +114,7 @@ class LLMClient:
         use_bifrost: bool = False,
         fallback_models: Optional[List[str]] = None,
         model_config_storage: Any = None,
+        http_client_factory: Optional[Callable[..., httpx.AsyncClient]] = None,
     ):
         """
         Args:
@@ -83,6 +130,7 @@ class LLMClient:
         self.default_temperature = default_temperature
         self.use_bifrost = use_bifrost or os.getenv("USE_BIFROST", "false").lower() == "true"
         self.model_config_storage = model_config_storage
+        self._http_client_factory = http_client_factory
         
         # Bifrost virtual key for x-bf-vk header
         self.bifrost_vk = os.getenv("BIFROST_VK")
@@ -110,12 +158,17 @@ class LLMClient:
             self.fallback_models = ["openrouter/openai/gpt-5-mini", "openrouter/openai/gpt-4o"]
         
         # Cache for override clients to avoid resource leaks
-        self._override_clients: Dict[str, AsyncOpenAI] = {}
+        self._override_clients: Dict[tuple, AsyncOpenAI] = {}
+        self._client_borrow_counts: Dict[int, int] = {}
+        self._retired_clients: Dict[int, AsyncOpenAI] = {}
+        self._borrowed_clients: ContextVar[dict[int, AsyncOpenAI] | None] = ContextVar(
+            f"llm_client_borrowed_{id(self)}", default=None
+        )
         
         # Configure default client
         self.client = self._create_client()
         if self.use_bifrost:
-            vk_status = f"[SET:{self.bifrost_vk[:8]}...]" if self.bifrost_vk and len(self.bifrost_vk) > 8 else ("[EMPTY]" if self.bifrost_vk == "" else "[MISSING]")
+            vk_status = "[SET]" if self.bifrost_vk else "[MISSING]"
             if self.client:
                 logger.info(f"✅ Bifrost enabled at {self.bifrost_url} | VK={vk_status} | fallbacks={self.fallback_models}")
             else:
@@ -127,18 +180,119 @@ class LLMClient:
         """
         Get or create an OpenAI client. Caches override clients to avoid resource leaks.
         """
+        profile = current_connection_profile()
+        if profile is not None:
+            if api_key_override and api_key_override != profile.api_key:
+                profile = replace(profile, api_key=api_key_override)
+            cache_key = profile.cache_key
+            if cache_key not in self._override_clients:
+                client = self._create_profile_client(profile)
+                if client:
+                    self._override_clients[cache_key] = client
+                    if len(self._override_clients) > 128:
+                        oldest_key = next(iter(self._override_clients))
+                        evicted = self._override_clients.pop(oldest_key)
+                        self._retire_client(evicted)
+            return self._track_client_borrow(self._override_clients.get(cache_key))
+
         if not api_key_override:
-            return self.client
+            return self._track_client_borrow(self.client)
         
         # Check cache first
         if api_key_override in self._override_clients:
-            return self._override_clients[api_key_override]
+            return self._track_client_borrow(self._override_clients[api_key_override])
         
         # Create and cache new client
         client = self._create_client(api_key_override)
         if client:
             self._override_clients[api_key_override] = client
+            if len(self._override_clients) > 128:
+                oldest_key = next(iter(self._override_clients))
+                evicted = self._override_clients.pop(oldest_key)
+                self._retire_client(evicted)
+        return self._track_client_borrow(client)
+
+    def _begin_client_borrow(self):
+        borrowed: dict[int, AsyncOpenAI] = {}
+        return self._borrowed_clients.set(borrowed), borrowed
+
+    def _track_client_borrow(self, client):
+        borrowed = self._borrowed_clients.get()
+        if client is None or borrowed is None or id(client) in borrowed:
+            return client
+        client_id = id(client)
+        borrowed[client_id] = client
+        self._client_borrow_counts[client_id] = self._client_borrow_counts.get(client_id, 0) + 1
         return client
+
+    async def _end_client_borrow(self, token, borrowed) -> None:
+        self._borrowed_clients.reset(token)
+        closable = []
+        for client_id in borrowed:
+            remaining = self._client_borrow_counts.get(client_id, 0) - 1
+            if remaining > 0:
+                self._client_borrow_counts[client_id] = remaining
+                continue
+            self._client_borrow_counts.pop(client_id, None)
+            client = self._retired_clients.pop(client_id, None)
+            if client is not None:
+                closable.append(client)
+        if closable:
+            await asyncio.gather(*(client.close() for client in closable), return_exceptions=True)
+
+    def _retire_client(self, client) -> None:
+        client_id = id(client)
+        self._retired_clients[client_id] = client
+        if self._client_borrow_counts.get(client_id, 0) == 0:
+            asyncio.create_task(self._close_retired_client(client_id))
+
+    async def _close_retired_client(self, client_id: int) -> None:
+        client = self._retired_clients.pop(client_id, None)
+        if client is not None:
+            await client.close()
+
+    async def close(self) -> None:
+        clients = list(self._override_clients.values()) + list(self._retired_clients.values())
+        self._override_clients.clear()
+        self._retired_clients.clear()
+        self._client_borrow_counts.clear()
+        if self.client:
+            clients.append(self.client)
+            self.client = None
+        await asyncio.gather(*(client.close() for client in clients), return_exceptions=True)
+
+    def _create_profile_client(self, profile) -> Optional[AsyncOpenAI]:
+        adapter = get_provider_adapter(profile.provider_type)
+        if not profile.api_key:
+            logger.warning(
+                "[LLM_CONNECTION] tenant_id=%s connection=%s provider=%s — credential missing",
+                profile.tenant_id,
+                profile.slug,
+                profile.provider_type,
+            )
+            return None
+        headers = adapter.request_headers(profile)
+        factory = self._http_client_factory or (
+            tenant_http_client if profile.enforce_endpoint_policy else httpx.AsyncClient
+        )
+        http_client = factory(headers=headers or None)
+        if adapter.strips_authorization:
+            async def strip_authorization(request: httpx.Request) -> None:
+                request.headers.pop("authorization", None)
+            http_client.event_hooks["request"].append(strip_authorization)
+        return AsyncOpenAI(
+            api_key=profile.api_key if not adapter.strips_authorization else "bifrost",
+            base_url=adapter.normalize_base_url(profile),
+            http_client=http_client,
+        )
+
+    def _uses_bifrost(self) -> bool:
+        profile = current_connection_profile()
+        return profile.provider_type == "bifrost" if profile else self.use_bifrost
+
+    def _active_fallback_models(self):
+        profile = current_connection_profile()
+        return profile.fallback_models if profile and profile.fallback_models is not None else self.fallback_models
     
     def _create_client(self, api_key_override: Optional[str] = None) -> Optional[AsyncOpenAI]:
         """
@@ -154,7 +308,7 @@ class LLMClient:
                               '[SET]' if api_key_override else '[NONE]',
                               '[SET]' if self.bifrost_vk else '[MISSING]')
                 return None
-            logger.debug(f"Creating Bifrost client with vk={'[SET:' + vk[:8] + '...]' if vk and len(vk) > 8 else '[SHORT/EMPTY]'}")
+            logger.debug("[LLM_CONNECTION] provider=bifrost credential=%s — creating SDK client", "[SET]" if vk else "[MISSING]")
             # Use custom httpx client with headers explicitly set.
             # Also strip Authorization header to match the working curl/Postman requests
             # (Bifrost auth should be via x-bf-vk).
@@ -220,6 +374,35 @@ class LLMClient:
         """Resolve catalog capabilities when storage is explicitly available."""
         if self.model_config_storage is None:
             return get_model_registry().get_config(model)
+        profile = current_connection_profile()
+        if profile is not None:
+            if profile.catalog_row is not None:
+                return await resolve_model_config(
+                    model,
+                    storage=self.model_config_storage,
+                    connection_catalog=[dict(profile.catalog_row)],
+                )
+            store = getattr(self.model_config_storage, "tenant_llm_connection_store", None)
+            if store is not None:
+                rows = []
+                if profile.slug == "system":
+                    status_doc = await self.model_config_storage.db.system_info.find_one({"_id": "llm_system_catalog"})
+                    generation = status_doc.get("active_catalog_generation") if status_doc else None
+                    if generation and not status_doc.get("catalog_stale"):
+                        rows = await store.get_catalog_generation("__system__", "system", generation)
+                else:
+                    connection = await store.get_connection(profile.tenant_id, profile.slug)
+                    if (
+                        connection
+                        and not connection.get("catalog_stale")
+                        and connection_catalog_source_is_current(connection)
+                    ):
+                        rows = await store.get_active_catalog(profile.tenant_id, profile.slug)
+                return await resolve_model_config(
+                    model,
+                    storage=self.model_config_storage,
+                    connection_catalog=rows,
+                )
         return await resolve_model_config(
             model,
             storage=self.model_config_storage,
@@ -319,6 +502,43 @@ class LLMClient:
             logger.debug(f"_supports_json_mode lookup failed for {model}: {e}")
             return True
 
+    def supports_json_schema_output(self, model: str) -> bool:
+        try:
+            from llm.model_config import ModelCapability
+
+            return get_model_registry().get_config(model).supports(
+                ModelCapability.JSON_SCHEMA
+            )
+        except Exception as exc:
+            logger.debug(
+                "json schema output capability lookup failed model=%s error=%s",
+                model,
+                exc,
+            )
+            return False
+
+    def phase_output_response_format(
+        self, model: str, schema: dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        if not self.supports_json_schema_output(model):
+            return None
+        compatibility_error = strict_output_schema_error(schema)
+        if compatibility_error is not None:
+            logger.warning(
+                "[PHASE] model=%s native structured output disabled: %s",
+                model,
+                compatibility_error,
+            )
+            return None
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "phase_output",
+                "strict": True,
+                "schema": schema,
+            },
+        }
+
     def _format_model_name(self, model: str) -> str:
         """
         Format model name for Bifrost compatibility.
@@ -327,6 +547,11 @@ class LLMClient:
         Provider prefix is set via BIFROST_PROVIDER env var (default: openrouter).
         If already in correct format or not using Bifrost, returns as-is.
         """
+        profile = current_connection_profile()
+        if profile:
+            adapter = get_provider_adapter(profile.provider_type)
+            formatter = getattr(adapter, "native_model_id", None)
+            return formatter(model, profile) if formatter else model
         if not self.use_bifrost:
             return model
 
@@ -370,13 +595,18 @@ class LLMClient:
         else:
             request_params.pop("extra_body", None)
 
+        profile = current_connection_profile()
+        adapter = get_provider_adapter(profile.provider_type) if profile else None
+        field, value = adapter.chat_reasoning(reasoning_effort) if adapter else (
+            ("extra_body.reasoning", {"effort": reasoning_effort})
+            if self.use_bifrost else ("reasoning_effort", reasoning_effort)
+        )
         request_params.pop("reasoning_effort", None)
-        if not self.use_bifrost:
-            request_params["reasoning_effort"] = reasoning_effort
-            return
-
-        extra_body["reasoning"] = {"effort": reasoning_effort}
-        request_params["extra_body"] = extra_body
+        if field == "extra_body.reasoning":
+            extra_body["reasoning"] = value
+            request_params["extra_body"] = extra_body
+        else:
+            request_params[field] = value
 
     @staticmethod
     def _bad_request_named_sampling_params(exc: BadRequestError) -> set:
@@ -413,6 +643,48 @@ class LLMClient:
 
         message = f"{exc.message or ''} {nested_error.get('message') or ''}".lower()
         return {key for key in ("temperature", "reasoning") if key in message}
+
+    @staticmethod
+    def _bad_request_rejects_response_format(exc: BadRequestError) -> bool:
+        body = exc.body if isinstance(exc.body, dict) else {}
+        nested_error = body.get("error") if isinstance(body.get("error"), dict) else {}
+        param = str(
+            getattr(exc, "param", None)
+            or body.get("param")
+            or nested_error.get("param")
+            or ""
+        ).lower()
+        if param == "response_format" or param.startswith("response_format."):
+            return True
+
+        message = f"{exc.message or ''} {nested_error.get('message') or ''}".lower()
+        if any(phrase in message for phrase in (
+            "response_format",
+            "response format",
+            "json_schema",
+            "json schema",
+        )):
+            return True
+
+        codes = {
+            str(code or "").lower()
+            for code in (
+                getattr(exc, "code", None),
+                body.get("code"),
+                nested_error.get("code"),
+            )
+        }
+        if codes & {
+            "invalid_response_format",
+            "unsupported_response_format",
+            "response_format_not_supported",
+            "invalid_json_schema",
+            "unsupported_json_schema",
+            "json_schema_not_supported",
+        }:
+            return True
+
+        return False
 
     @staticmethod
     def _bad_request_blames_sampling_params(exc: BadRequestError) -> bool:
@@ -461,6 +733,8 @@ class LLMClient:
 
         return dropped
     
+    @route_each_model_call
+    @_borrow_cached_clients
     async def chat_completion(
         self,
         messages: List[Dict[str, str]],
@@ -489,6 +763,7 @@ class LLMClient:
         Returns:
             Dict with 'content' and optional 'tool_calls'
         """
+        request_params: Dict[str, Any] = {}
         try:
             # Determine model and temperature
             selected_model = model or self.default_model
@@ -538,9 +813,13 @@ class LLMClient:
             # Add Bifrost fallbacks if enabled. None = caller didn't override,
             # use the instance default; [] = caller explicitly disabled fallback.
             effective_fallback_models = (
-                fallback_models_override if fallback_models_override is not None else self.fallback_models
+                fallback_models_override if fallback_models_override is not None else self._active_fallback_models()
             )
-            if self.use_bifrost and effective_fallback_models:
+            if (
+                self._uses_bifrost()
+                and effective_fallback_models
+                and kwargs.get("response_format") is None
+            ):
                 request_params['extra_body'] = {'fallbacks': effective_fallback_models}
             
             # Merge any additional kwargs without losing Bifrost fallbacks.
@@ -573,9 +852,9 @@ class LLMClient:
                     "gen_ai.request.model": model_name,
                     "gen_ai.request.temperature": selected_temperature,
                     "gen_ai.request.max_tokens": max_tokens or 0,
-                    "bifrost.used": self.use_bifrost,
+                    "bifrost.used": self._uses_bifrost(),
                     "AppFactory.llm.provider": "openai",
-                    "AppFactory.llm.gateway": "bifrost" if self.use_bifrost else "direct",
+                    "AppFactory.llm.gateway": "bifrost" if self._uses_bifrost() else "direct",
                     "AppFactory.llm.request_type": "chat_completion",
                     "AppFactory.llm.model_family": model_name.split("-")[0] if "-" in model_name else model_name
                 },
@@ -651,6 +930,8 @@ class LLMClient:
                     usage = getattr(response, "usage", None)
                     resp_model = getattr(response, "model", "")
                     response_id = getattr(response, "id", None) or None
+                cache = cache_outcome(response)
+                _log_cache_outcome(resp_model, cache)
                 
                 # Add response preview as a Jaeger event (no truncation)
                 try:
@@ -688,6 +969,7 @@ class LLMClient:
                 "reasoning": reasoning_content,  # Reasoning/thinking content from models that support it
                 "param_downgrade": param_downgrade,  # Set if temperature/reasoning_effort got stripped and retried
                 "response_id": response_id,
+                "cache": cache,
             }
 
             
@@ -699,8 +981,16 @@ class LLMClient:
                 self.tracer.set_error(span, e)  # type: ignore[name-defined]
             except Exception:
                 pass
-            raise RuntimeError(f"LLM call failed: {str(e)}")
+            if (
+                isinstance(e, BadRequestError)
+                and "response_format" in request_params
+                and self._bad_request_rejects_response_format(e)
+            ):
+                raise StructuredOutputRejectedError(e) from e
+            raise RuntimeError(f"LLM call failed: {str(e)}") from e
     
+    @route_each_model_call
+    @_borrow_cached_clients
     async def chat_completion_with_json(
         self,
         messages: List[Dict[str, str]],
@@ -816,6 +1106,8 @@ class LLMClient:
         except Exception as e:
             raise RuntimeError(f"LLM JSON call failed: {str(e)}")
     
+    @route_each_model_call
+    @_borrow_cached_clients
     async def stream_completion_with_callback(
         self,
         messages: List[Dict[str, str]],
@@ -831,7 +1123,8 @@ class LLMClient:
         Returns dict with 'content', 'reasoning', and optionally 'tool_calls'.
         """
         import time
-        
+
+        request_params: Dict[str, Any] = {}
         try:
             selected_model = model or self.default_model
             selected_temperature = resolve_temperature_input(
@@ -856,9 +1149,13 @@ class LLMClient:
                 request_params["temperature"] = selected_temperature
 
             effective_fallback_models = (
-                fallback_models_override if fallback_models_override is not None else self.fallback_models
+                fallback_models_override if fallback_models_override is not None else self._active_fallback_models()
             )
-            if self.use_bifrost and effective_fallback_models:
+            if (
+                self._uses_bifrost()
+                and effective_fallback_models
+                and kwargs.get("response_format") is None
+            ):
                 request_params['extra_body'] = {'fallbacks': effective_fallback_models}
 
             reasoning_effort = kwargs.pop("reasoning_effort", None)
@@ -1058,8 +1355,16 @@ class LLMClient:
         except AgentModelParamsValidationError:
             raise
         except Exception as e:
-            raise RuntimeError(f"LLM streaming call failed: {str(e)}")
+            if (
+                isinstance(e, BadRequestError)
+                and "response_format" in request_params
+                and self._bad_request_rejects_response_format(e)
+            ):
+                raise StructuredOutputRejectedError(e) from e
+            raise RuntimeError(f"LLM streaming call failed: {str(e)}") from e
     
+    @route_each_model_call
+    @_borrow_cached_clients
     async def stream_completion_with_json(
         self,
         messages: List[Dict[str, str]],
@@ -1261,6 +1566,8 @@ class LLMClient:
         except Exception as e:
             raise RuntimeError(f"LLM streaming JSON call failed: {str(e)}")
     
+    @route_each_model_call
+    @_borrow_cached_clients
     async def stream_completion(
         self,
         messages: List[Dict[str, str]],
@@ -1307,9 +1614,9 @@ class LLMClient:
             # Add Bifrost fallbacks if enabled. None = caller didn't override,
             # use the instance default; [] = caller explicitly disabled fallback.
             effective_fallback_models = (
-                fallback_models_override if fallback_models_override is not None else self.fallback_models
+                fallback_models_override if fallback_models_override is not None else self._active_fallback_models()
             )
-            if self.use_bifrost and effective_fallback_models:
+            if self._uses_bifrost() and effective_fallback_models:
                 request_params['extra_body'] = {'fallbacks': effective_fallback_models}
             
             # Merge any additional kwargs
@@ -1655,9 +1962,9 @@ class LLMClient:
         if cc_tools_sanitized:
             request_params["tools"] = cc_tools_sanitized
         effective_fallback_models = (
-            fallback_models_override if fallback_models_override is not None else self.fallback_models
+            fallback_models_override if fallback_models_override is not None else self._active_fallback_models()
         )
-        if self.use_bifrost and effective_fallback_models:
+        if self._uses_bifrost() and effective_fallback_models:
             request_params["extra_body"] = {"fallbacks": effective_fallback_models}
         self._apply_chat_reasoning_effort(request_params, reasoning_effort)
         if temperature is not None:
@@ -1705,6 +2012,8 @@ class LLMClient:
         tool_calls_acc: Dict[int, Dict[str, str]] = {}
         emitted_start: set = set()
         usage_data: Optional[Dict[str, Any]] = None
+        cache: Optional[Dict[str, Any]] = None
+        reasoning = ReasoningTally()
         final_finish_reason: Optional[str] = None
         work_flushed = False
         response_id: Optional[str] = None
@@ -1772,19 +2081,24 @@ class LLMClient:
                 response_id = chunk.id
                 yield {"type": "response.started", "response_id": response_id}
 
-            # Usage rides a FINAL chunk that has no choices (include_usage
-            # opt-in) — read it before the empty-choices skip or it is lost.
+            # Usage and the gateway's cache verdict ride the FINAL chunk —
+            # read them before the empty-choices skip or they are lost.
+            chunk_cache = cache_outcome(chunk)
+            if chunk_cache is not None:
+                cache = chunk_cache
             if getattr(chunk, "usage", None):
                 usage_data = {
                     "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0),
                     "completion_tokens": getattr(chunk.usage, "completion_tokens", 0),
                     "total_tokens": getattr(chunk.usage, "total_tokens", 0),
                 }
+                reasoning.add_usage(chunk.usage)
             if not chunk.choices:
                 continue
 
             choice = chunk.choices[0]
             delta = choice.delta
+            reasoning.add_delta(delta)
 
             if delta.content:
                 text_content += delta.content
@@ -1837,16 +2151,21 @@ class LLMClient:
                 yield ev
         # response.done is the accounting envelope — emitted last so it can
         # carry the trailing usage chunk (include_usage) when it arrives.
+        _log_cache_outcome(model_name, cache)
         yield {
             "type": "response.done",
             "response": None,
             "response_id": response_id,
             "usage": usage_data,
+            "cache": cache,
             "stop_reason": final_finish_reason,
+            "reasoning_signals": reasoning.as_dict(),
         }
 
     # ------------------------------------------------------------------
 
+    @route_each_model_call
+    @_borrow_cached_clients
     async def stream_responses(
         self,
         input_items: List[Dict[str, Any]],
@@ -1998,9 +2317,9 @@ class LLMClient:
                 request_params["temperature"] = effective_temperature
 
             effective_fallback_models = (
-                fallback_models_override if fallback_models_override is not None else self.fallback_models
+                fallback_models_override if fallback_models_override is not None else self._active_fallback_models()
             )
-            if self.use_bifrost and effective_fallback_models:
+            if self._uses_bifrost() and effective_fallback_models:
                 request_params['extra_body'] = {'fallbacks': effective_fallback_models}
             
             request_params.update(kwargs)
@@ -2217,7 +2536,9 @@ class LLMClient:
                         stop_reason = 'tool_calls'
                     elif status == 'completed':
                         stop_reason = 'stop'
-                    yield {"type": "response.done", "response": response, "response_id": current_response_id, "usage": usage_data, "stop_reason": stop_reason}
+                    cache = cache_outcome(event)
+                    _log_cache_outcome(model_name, cache)
+                    yield {"type": "response.done", "response": response, "response_id": current_response_id, "usage": usage_data, "stop_reason": stop_reason, "cache": cache}
                 
                 elif event_type == 'error':
                     error = getattr(event, 'error', {})

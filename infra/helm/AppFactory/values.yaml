@@ -27,7 +27,16 @@ backend:
   service:
     type: ClusterIP
     port: 8000
-  resources: {}
+  # With no limit the backend grew until the prod node (7.3 GiB, no swap) froze instead of OOM-killing it.
+  resources:
+    limits:
+      memory: 1536Mi
+    requests:
+      memory: 512Mi
+  # Time for dockerd to stop its containers and exit by itself (it gives them 10 s and gives up
+  # at 15 s; 1-10 s measured on staging): killed instead, it can leave the data root, which
+  # outlives the pod, half-written.
+  terminationGracePeriodSeconds: 30
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -38,37 +47,58 @@ backend:
   # Configure git identity inside the backend pod at startup
   gitConfig:
     enabled: true
-    email: "ci@cu"
+    email: "ci@AppFactory"
     name: "CI"
 
-  containerUse:
-    enabled: true
-    cliPath: /usr/local/bin/cu
-    dockerHost: tcp://localhost:2375
-    installCu: false
-    cuInstallScriptUrl: https://raw.githubusercontent.com/dagger/container-use/main/install.sh
-    # Optional mirror and retry policy for idempotent installs
-    cuMirrorUrl: ""
-    installRetries: 5
-    installRetryDelaySeconds: 3
+  # DOCKER_HOST of the backend, and the address the OpenSandbox server and the backend
+  # reach the sandboxes' Docker daemon at.
+  dockerHost: tcp://localhost:2375
 
   dind:
     enabled: true
-    image: docker:24.0-dind
+    mcpMemoryMib: 128
+    # Empty selects the dind image built alongside the backend; overrides need util-linux.
+    image: ""
+    # dockerd must stay first: if args start with a flag, the image
+    # entrypoint prepends its own --host=tcp://0.0.0.0:2375.
     args:
-      - --host=tcp://0.0.0.0:2375
+      - dockerd
+      - --host=unix:///var/run/docker.sock
+      - --host=tcp://127.0.0.1:2375
       - --insecure-registry=docker-registry:5000
       - --insecure-registry=registry.AppFactory.example.com
     env:
       DOCKER_TLS_CERTDIR: ""
+      DIND_DAEMON_RESERVE_MIB: ""
     privileged: true
-    resources: {}
+    resources:
+      requests:
+        memory: 256Mi
+      limits:
+        memory: 1536Mi
+    # Docker's data root and the OpenSandbox server's records share this claim, so snapshot
+    # images and the records naming them are kept or lost together.
     storage:
-      type: emptyDir
+      # local-path neither caps writes at this size nor resizes a claim: the nodes' disk alerts
+      # are the limit, and changing it later fails helm upgrade. 12Gi was the tightest stand's
+      # headroom below its disk alert (staging, 2026-10-11).
+      size: 12Gi
+      storageClassName: local-path
     # Kubernetes secret of type kubernetes.io/dockerconfigjson.
     # Copied into a writable /root/.docker/config.json during pod startup so
     # Docker CLI can authenticate and still update config atomically.
     registrySecretName: ""
+
+  openSandbox:
+    enabled: true
+    image: opensandbox/server:release-1.1.0@sha256:68ca0212a2749b2c73096ce2ec0264455c64442c45f81007db442f52bf84c9d1
+    apiKeySecretName: backend-secrets
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 512Mi
 
 ingress:
   enabled: true

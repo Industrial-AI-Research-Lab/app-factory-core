@@ -1,3 +1,16 @@
+{{- if and .Values.backend.openSandbox.enabled (not .Values.backend.dind.enabled) }}
+{{- fail "OpenSandbox requires the pod's dind so its port checks share the Docker network namespace" }}
+{{- end }}
+{{- $mcpMemory := "0" }}
+{{- if and .Values.backend.dind.enabled (regexMatch "^tcp://(localhost|127\\.0\\.0\\.1|\\[::1\\]):[0-9]+$" .Values.backend.dockerHost) }}
+{{- $mcpMemory = .Values.backend.dind.mcpMemoryMib | toString }}
+{{- if not (regexMatch "^(0|[1-9][0-9]*)$" $mcpMemory) }}
+{{- fail "backend.dind.mcpMemoryMib must be a nonnegative integer" }}
+{{- end }}
+{{- end }}
+{{- if .Values.backend.dind.enabled }}
+{{- include "AppFactory.validateDindMemory" (dict "dind" .Values.backend.dind "mcpMemory" $mcpMemory) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +20,10 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   replicas: {{ .Values.backend.replicaCount }}
+  # A rolling update starts the new pod while the old one runs, and both dockerds would write
+  # to the same data root claim.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: AppFactory-backend
@@ -17,6 +34,7 @@ spec:
         app.kubernetes.io/name: AppFactory-backend
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.backend.terminationGracePeriodSeconds }}
       imagePullSecrets:
 {{- range .Values.imagePullSecrets }}
         - name: {{ .name }}
@@ -32,11 +50,15 @@ spec:
             - name: {{ .name | quote }}
               value: {{ .value | quote }}
 {{- end }}
-{{- if .Values.backend.containerUse.enabled }}
-            - name: CONTAINER_USE_CLI_PATH
-              value: {{ .Values.backend.containerUse.cliPath | quote }}
             - name: DOCKER_HOST
-              value: {{ .Values.backend.containerUse.dockerHost | quote }}
+              value: {{ .Values.backend.dockerHost | quote }}
+{{- if ne $mcpMemory "0" }}
+            - name: AppFactory_MCP_CGROUP_PARENT
+              value: /docker/mcp
+{{- end }}
+{{- if .Values.backend.openSandbox.enabled }}
+            - name: OPENSANDBOX_DOCKER_HOST
+              value: {{ .Values.backend.dockerHost | quote }}
 {{- end }}
 {{- if .Values.backend.gitConfig.enabled }}
             - name: GIT_USER_EMAIL
@@ -58,30 +80,33 @@ spec:
                   - -c
                   - |
                     set -e
-                    git config --global user.email "${GIT_USER_EMAIL:-ci@cu}"
+                    git config --global user.email "${GIT_USER_EMAIL:-ci@AppFactory}"
                     git config --global user.name "${GIT_USER_NAME:-CI}"
 {{- end }}
           resources: {{ toYaml .Values.backend.resources | nindent 12 }}
-          volumeMounts:
-{{- if .Values.backend.containerUse.enabled }}
-            - name: cu-bin
-              mountPath: /opt/cu
-{{- end }}
 {{- if .Values.backend.dind.registrySecretName }}
+          volumeMounts:
             - name: docker-config
               mountPath: /root/.docker
 {{- end }}
 {{- if .Values.backend.dind.enabled }}
         - name: dind
-          image: {{ .Values.backend.dind.image | quote }}
+          image: {{ default (printf "%s/%s/dind:%s" .Values.imageRegistry .Values.imageNamespace .Values.backend.image.tag) .Values.backend.dind.image | quote }}
+          # Keep the image entrypoint: docker-init reaps zombie shims and the dind wrapper
+          # prepares mounts and controllers required by dockerd.
+          command:
+            - /bin/sh
+            - -c
+            - |
+{{ .Files.Get "files/dind/start.sh" | indent 14 }}
+            - dind
           securityContext:
             privileged: {{ .Values.backend.dind.privileged }}
-{{- if .Values.backend.dind.env }}
+          resources: {{ toYaml .Values.backend.dind.resources | nindent 12 }}
           env:
-{{- range $k, $v := .Values.backend.dind.env }}
+{{- range $k, $v := merge (dict "DIND_MCP_MEMORY_MIB" $mcpMemory) (default dict .Values.backend.dind.env) }}
             - name: {{ $k | quote }}
               value: {{ $v | quote }}
-{{- end }}
 {{- end }}
 {{- if .Values.backend.dind.args }}
           args:
@@ -89,12 +114,37 @@ spec:
             - {{ . | quote }}
 {{- end }}
 {{- end }}
-          ports:
-            - containerPort: 2375
-              name: docker
           volumeMounts:
-            - name: dind-storage
+            - name: docker-data
               mountPath: /var/lib/docker
+              subPath: docker
+{{- end }}
+
+{{- if .Values.backend.openSandbox.enabled }}
+        - name: opensandbox
+          image: {{ .Values.backend.openSandbox.image | quote }}
+          command: ["/bin/sh", "/etc/opensandbox/start.sh"]
+          env:
+            - name: DOCKER_HOST
+              value: {{ .Values.backend.dockerHost | quote }}
+            - name: OPENSANDBOX_SERVER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.backend.openSandbox.apiKeySecretName | quote }}
+                  key: OPENSANDBOX_API_KEY
+          resources: {{ toYaml .Values.backend.openSandbox.resources | nindent 12 }}
+          volumeMounts:
+            - name: opensandbox-config
+              mountPath: /etc/opensandbox
+              readOnly: true
+            - name: docker-data
+              mountPath: /root/.opensandbox
+              subPath: opensandbox
+{{- if .Values.backend.dind.registrySecretName }}
+            - name: docker-config
+              mountPath: /root/.docker
+              readOnly: true
+{{- end }}
 {{- end }}
 
       initContainers:
@@ -116,57 +166,19 @@ spec:
               subPath: .dockerconfigjson
               readOnly: true
 {{- end }}
-{{- if and .Values.backend.containerUse.enabled .Values.backend.containerUse.installCu }}
-        - name: install-cu
-          image: "{{ .Values.imageRegistry }}/{{ .Values.imageNamespace }}/{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
-          command: ["/bin/sh","-c"]
-          args:
-            - |
-              set -eu
-              # Idempotent: skip if already present in shared volume
-              if [ -x /opt/cu/cu ]; then
-                echo "cu already present at /opt/cu/cu; skipping install"
-                exit 0
-              fi
-              # Try to copy baked-in cu from backend image PATH first (no network)
-              if command -v cu >/dev/null 2>&1; then
-                cp "$(command -v cu)" /opt/cu/cu && chmod +x /opt/cu/cu && exit 0
-              fi
-              # Fallback: attempt network installer with retries/mirror
-              INSTALL_URL="{{ .Values.backend.containerUse.cuInstallScriptUrl }}"
-              {{- if .Values.backend.containerUse.cuMirrorUrl }}
-              MIRROR_URL="{{ .Values.backend.containerUse.cuMirrorUrl }}"
-              {{- end }}
-              i=0; max={{ default 5 .Values.backend.containerUse.installRetries }}; delay={{ default 3 .Values.backend.containerUse.installRetryDelaySeconds }}
-              success=0
-              while [ $i -lt $max ]; do
-                echo "Attempt $((i+1))/$max: installing cu from $INSTALL_URL"
-                if curl -fsSL "$INSTALL_URL" | bash; then success=1; break; fi
-                {{- if .Values.backend.containerUse.cuMirrorUrl }}
-                echo "Primary failed; trying mirror $MIRROR_URL"
-                if curl -fsSL "$MIRROR_URL" | bash; then success=1; break; fi
-                {{- end }}
-                i=$((i+1)); echo "Retrying in ${delay}s..."; sleep $delay
-              done
-              if [ "$success" != "1" ] && ! command -v cu >/dev/null 2>&1 && [ ! -x /root/.local/bin/cu ]; then
-                echo "cu install failed" >&2; exit 1
-              fi
-              SRC="$(command -v cu || echo /root/.local/bin/cu)"
-              if [ -x "$SRC" ]; then
-                cp "$SRC" /opt/cu/cu
-                chmod +x /opt/cu/cu
-              else
-                echo "cu binary not found after install attempts" >&2; exit 1
-              fi
-          volumeMounts:
-            - name: cu-bin
-              mountPath: /opt/cu
-{{- end }}
 
+{{- if or .Values.backend.openSandbox.enabled .Values.backend.dind.enabled .Values.backend.dind.registrySecretName }}
       volumes:
+{{- end }}
+{{- if .Values.backend.openSandbox.enabled }}
+        - name: opensandbox-config
+          configMap:
+            name: {{ include "AppFactory.fullname" . }}-opensandbox
+{{- end }}
 {{- if .Values.backend.dind.enabled }}
-        - name: dind-storage
-          emptyDir: {}
+        - name: docker-data
+          persistentVolumeClaim:
+            claimName: {{ include "AppFactory.fullname" . }}-backend-docker
 {{- end }}
 {{- if .Values.backend.dind.registrySecretName }}
         - name: docker-config
@@ -174,10 +186,6 @@ spec:
         - name: docker-registry-auth
           secret:
             secretName: {{ .Values.backend.dind.registrySecretName | quote }}
-{{- end }}
-{{- if .Values.backend.containerUse.enabled }}
-        - name: cu-bin
-          emptyDir: {}
 {{- end }}
 ---
 apiVersion: v1

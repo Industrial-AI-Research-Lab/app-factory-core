@@ -13,6 +13,7 @@ from typing import Dict, Any, List, Callable, Optional
 import asyncio
 import logging
 import os
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
@@ -20,6 +21,8 @@ import json
 
 from uuid_utils import uuid7  # UUID v7: time-ordered, lexicographically sortable
                               # Move to stdlib `from uuid import uuid7` on Python 3.13+
+
+from utils.json_stream import json_size_head_tail
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,10 @@ logger = logging.getLogger(__name__)
 # investigation (e.g. "did the critic LLM keep streaming after the auction
 # wait_for cancelled?"). Read once at import — restart the process to toggle.
 _PERSIST_STREAM_DELTAS = os.getenv("PERSIST_STREAM_DELTAS", "false").lower() == "true"
+
+# Caps the memory one SSE connection holds, not what it receives: a connection
+# that falls further behind is cut off and resumes from storage.
+SUBSCRIBER_QUEUE_SIZE = 100
 
 
 # Ceiling on a single event field before it is replaced with a bounded preview.
@@ -60,19 +67,19 @@ def _bound_event_payload(data: Dict[str, Any]) -> Dict[str, Any]:
     for key in _BOUNDED_EVENT_FIELDS:
         if key not in data:
             continue
-        raw = json.dumps(data[key], ensure_ascii=False, default=str).encode(
-            "utf-8", errors="replace"
+        size, head_bytes, tail_bytes = json_size_head_tail(
+            data[key], _EVENT_PREVIEW_HEAD_BYTES, _EVENT_PREVIEW_TAIL_BYTES
         )
-        if len(raw) <= _EVENT_FIELD_MAX_BYTES:
+        if size <= _EVENT_FIELD_MAX_BYTES:
             continue
         if bounded is None:
             bounded = dict(data)
-        head = raw[:_EVENT_PREVIEW_HEAD_BYTES].decode("utf-8", errors="replace")
-        tail = raw[-_EVENT_PREVIEW_TAIL_BYTES:].decode("utf-8", errors="replace")
+        head = head_bytes.decode("utf-8", errors="replace")
+        tail = tail_bytes.decode("utf-8", errors="replace")
         bounded[key] = {
             "_truncated": True,
-            "_original_bytes": len(raw),
-            "preview": f"{head}\n...[elided — {len(raw)} bytes]...\n{tail}",
+            "_original_bytes": size,
+            "preview": f"{head}\n...[elided — {size} bytes]...\n{tail}",
         }
     return bounded if bounded is not None else data
 
@@ -157,12 +164,21 @@ _RUN_ID_OPTIONAL_EVENTS = frozenset({
     # to any snapshot); they carry run_id inside data when relevant but
     # don't require it at the emitter level.
     "snapshot_created",
+    # A project's sandbox opens and closes across runs, and for chat replies outside any run.
+    "sandbox_opened",
+    "sandbox_closed",
 })
 
 # Per-event-type one-shot warning dedup. Without this every auction emit
 # floods the log with the same warning. We want ONE line per type per
 # process so the user sees the surface area without noise.
 _RUN_ID_WARNED: set = set()
+
+
+@dataclass
+class _Overflow:
+    first_event_id: str
+    dropped: int = 1
 
 
 class EventEmitter:
@@ -185,7 +201,8 @@ class EventEmitter:
         """
         # Subscribers (SSE connections)
         self.subscribers: Dict[str, List[asyncio.Queue]] = {}
-        
+        self._overflows: Dict[asyncio.Queue, _Overflow] = {}
+
         # Event history (for replay/debugging)
         self.event_history: List[Dict] = []
         self.max_history = 1000
@@ -310,23 +327,7 @@ class EventEmitter:
         # connection-pool reordering could land event B's queue.put_nowait
         # before event A's, causing the FE to drop A and Mongo's replay
         # query ({$gt: B}) to never re-deliver it.
-        # NOTE: Use non-blocking queue writes to avoid backpressure stalls.
-        # If any subscriber queue is full or stuck, we drop the event for
-        # that subscriber instead of blocking the whole system.
-        if project_id in self.subscribers:
-            for queue in self.subscribers[project_id]:
-                try:
-                    queue.put_nowait(event)
-                except Exception:
-                    pass  # Queue might be closed or full
-
-        # Notify global subscribers
-        if "global" in self.subscribers:
-            for queue in self.subscribers["global"]:
-                try:
-                    queue.put_nowait(event)
-                except Exception:
-                    pass
+        self._publish(project_id, event)
 
         # Persist to MongoDB (if storage backend available).
         # Delta events are skipped by default (high-volume, ephemeral) — set
@@ -357,7 +358,48 @@ class EventEmitter:
                         callback(event)
                 except Exception as e:
                     print(f"Callback error: {e}")
-    
+
+    async def publish_existing(self, event: Dict[str, Any]) -> None:
+        project_id = (event.get("data") or {}).get("project_id")
+        if not project_id or not event.get("event_id"):
+            raise ValueError("Persisted event needs event_id and project_id")
+        if any(
+            item.get("event_id") == event["event_id"] for item in self.event_history
+        ):
+            return
+        self.event_history.append(event)
+        if len(self.event_history) > self.max_history:
+            self.event_history.pop(0)
+        self._publish(project_id, event)
+        for callback in self.callbacks.get(event["type"], []):
+            try:
+                if asyncio.iscoroutinefunction(callback):
+                    await callback(event)
+                else:
+                    callback(event)
+            except Exception as exc:
+                logger.warning(
+                    "[FINALIZE] project_id=%s event_id=%s callback failed: %s",
+                    project_id,
+                    event["event_id"],
+                    exc,
+                )
+
+    def _publish(self, project_id: str, event: Dict[str, Any]) -> None:
+        # Never wait on a queue: a tab that stopped reading would stall the agent.
+        # An overflowed queue gets nothing newer, so its client's Last-Event-ID
+        # stays before the first lost event and its reconnect replays the rest.
+        for subscriber_id in (project_id, "global"):
+            for queue in self.subscribers.get(subscriber_id, ()):
+                overflow = self._overflows.get(queue)
+                if overflow is not None:
+                    overflow.dropped += 1
+                    continue
+                try:
+                    queue.put_nowait(event)
+                except asyncio.QueueFull:
+                    self._overflows[queue] = _Overflow(event["event_id"])
+
     def subscribe(self, project_id: str = "global") -> asyncio.Queue:
         """
         Subscribe to events for a project.
@@ -368,7 +410,7 @@ class EventEmitter:
         Returns:
             Queue that will receive events
         """
-        queue = asyncio.Queue(maxsize=100)
+        queue = asyncio.Queue(maxsize=SUBSCRIBER_QUEUE_SIZE)
         
         if project_id not in self.subscribers:
             self.subscribers[project_id] = []
@@ -379,6 +421,15 @@ class EventEmitter:
     
     def unsubscribe(self, project_id: str, queue: asyncio.Queue):
         """Unsubscribe from events"""
+        overflow = self._overflows.pop(queue, None)
+        if overflow is not None:
+            logger.warning(
+                "[SSE] project_id=%s dropped=%d first_dropped=%s — connection fell behind and "
+                "was cut off; stored events reach the client when it reconnects with its Last-Event-ID",
+                project_id,
+                overflow.dropped,
+                overflow.first_event_id,
+            )
         if project_id in self.subscribers:
             try:
                 self.subscribers[project_id].remove(queue)
@@ -439,6 +490,10 @@ class EventEmitter:
         """
         try:
             while not self._shutting_down:
+                if queue in self._overflows:
+                    # No draining: the reconnect replays from the last frame
+                    # sent, so stored events still queued here come back too.
+                    return
                 try:
                     # Use timeout to allow checking shutdown flag
                     event = await asyncio.wait_for(queue.get(), timeout=1.0)
@@ -470,6 +525,14 @@ class EventEmitter:
                             event.get('type'), event.get('event_id'), e,
                         )
                         continue
+                    if (event.get("data") or {}).get("transition_id") and event.get("type") in {
+                        "project_completed", "project_failed", "project_stopped"
+                    }:
+                        terminal_json = json.dumps(
+                            {"event": event}, default=_sse_json_default
+                        )
+                        yield f"event: terminal_sync\ndata: {terminal_json}\n\n"
+                        continue
                     yield f"event: {event['type']}\n"
                     yield f"data: {data_json}\n"
                     yield f"id: {event['event_id']}\n\n"
@@ -497,6 +560,7 @@ class EventEmitter:
         
         # Clear subscribers
         self.subscribers.clear()
+        self._overflows.clear()
     
     def clear_history(self):
         """Clear event history"""

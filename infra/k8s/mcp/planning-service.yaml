@@ -1,0 +1,27 @@
+# Service for the Planning MCP (companion to planning-deployment.yaml).
+# ClusterIP only: the MCP endpoint /mcp is consumed inside the cluster
+# (AppFactory backend ExternalMCPClient, streamable-http mode).
+# Port 8080 matches server PORT and Dockerfile EXPOSE.
+#
+# OPERATOR — must set before apply:
+#  1. namespace — injected by kustomization.yaml (placeholder `oil-gas-mcp`).
+#  2. DNS name for the AppFactory MCP registration (tool_configurations /
+#     MCPServerDiscoverRequest.endpoint), e.g.
+#     http://oil-gas-planning.<namespace>.svc.cluster.local:8080/mcp
+#     — the endpoint URL is registered in AppFactory, NOT hardcoded here.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oil-gas-planning
+  labels:
+    app: oil-gas-planning
+spec:
+  type: ClusterIP
+  selector:
+    app: oil-gas-planning
+  ports:
+    - name: mcp
+      port: 8080
+      targetPort: mcp
+      protocol: TCP

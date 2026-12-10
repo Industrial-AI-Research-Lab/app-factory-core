@@ -4,9 +4,10 @@ A Jaeger **all-in-one** container plus a narrow authenticated OTLP gateway for t
 The backends export over the private compose network; adapters outside that network use the
 host-facing gateway. Run **Actions → Deploy Jaeger (inner cluster) → Run workflow**.
 
-This is **not** the external cluster's Jaeger. That one is `.github/workflows/deploy-jaeger.yml`
-(kubectl into the K3s cluster, Authelia-protected UI on a public FQDN). This one is docker-compose
-on node20, alongside the stand's existing grafana/loki/promtail.
+This is **not** the Jaeger of the Hetzner clusters: they send traces to Jaeger on the shared
+logging host, which is not in this repository (see
+[handbook/operations/infrastructure.md](../../handbook/operations/infrastructure.md)). This one is
+docker-compose on node20, alongside the stand's existing grafana/loki/promtail.
 
 ## How it wires up
 

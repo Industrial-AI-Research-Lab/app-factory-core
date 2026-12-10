@@ -34,6 +34,7 @@ class ModelCapability(str, Enum):
     REASONING = "reasoning"  # Extended thinking/chain-of-thought
     TOOL_CALLING = "tool_calling"  # Function/tool calling
     JSON_MODE = "json_mode"  # Structured JSON output
+    JSON_SCHEMA = "json_schema"
     VISION = "vision"  # Image understanding
     STREAMING = "streaming"  # Streaming responses
     RESPONSES_API = "responses_api"  # OpenAI Responses API support
@@ -211,6 +212,7 @@ DEFAULT_MODEL_CONFIGS: Dict[str, ModelConfig] = {
         capabilities=[
             ModelCapability.TOOL_CALLING,
             ModelCapability.JSON_MODE,
+            ModelCapability.JSON_SCHEMA,
             ModelCapability.STREAMING,
         ],
         force_temperature=1.0,  # GPT-5 requires temp=1
@@ -222,6 +224,7 @@ DEFAULT_MODEL_CONFIGS: Dict[str, ModelConfig] = {
         capabilities=[
             ModelCapability.TOOL_CALLING,
             ModelCapability.JSON_MODE,
+            ModelCapability.JSON_SCHEMA,
             ModelCapability.STREAMING,
             ModelCapability.REASONING,
         ],
@@ -241,6 +244,7 @@ DEFAULT_MODEL_CONFIGS: Dict[str, ModelConfig] = {
         capabilities=[
             ModelCapability.TOOL_CALLING,
             ModelCapability.JSON_MODE,
+            ModelCapability.JSON_SCHEMA,
             ModelCapability.STREAMING,
         ],
     ),
@@ -253,6 +257,7 @@ DEFAULT_MODEL_CONFIGS: Dict[str, ModelConfig] = {
             ModelCapability.REASONING,
             ModelCapability.TOOL_CALLING,
             ModelCapability.JSON_MODE,
+            ModelCapability.JSON_SCHEMA,
         ],
         reasoning=ReasoningConfig(
             enabled=True,
@@ -272,6 +277,7 @@ DEFAULT_MODEL_CONFIGS: Dict[str, ModelConfig] = {
             ModelCapability.REASONING,
             ModelCapability.TOOL_CALLING,
             ModelCapability.JSON_MODE,
+            ModelCapability.JSON_SCHEMA,
         ],
         reasoning=ReasoningConfig(
             enabled=True,
@@ -592,6 +598,10 @@ async def get_context_length_from_cache(model_id: str, storage=None) -> Optional
 
         storage = deps.get_storage()
     if not storage:
+        return None
+    from llm.catalog_settings import openrouter_catalog_enabled
+
+    if not openrouter_catalog_enabled():
         return None
     try:
         cache_doc = await storage.db.system_info.find_one({"_id": "models_cache"})

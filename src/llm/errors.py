@@ -38,6 +38,13 @@ class ContextOverflowError(RuntimeError):
         self.segment = segment
 
 
+class StructuredOutputRejectedError(RuntimeError):
+    def __init__(self, provider_error: Exception):
+        super().__init__(f"Provider rejected structured output: {provider_error}")
+        self.provider_error = provider_error
+        self.status_code = getattr(provider_error, "status_code", 400)
+
+
 # Provider error codes that unambiguously mean "over the context window".
 _OVERFLOW_CODES = frozenset({"context_length_exceeded"})
 
@@ -218,8 +225,11 @@ def _http_status_from_text(text: str) -> Optional[int]:
 def is_transient_provider_error(err: Any, *, error_type: Optional[str] = None) -> bool:
     """True when a stream/provider failure is worth retrying (AppFactory-316)."""
     import asyncio
+    from llm.connection_resolver import ConnectionResolutionError
 
     if isinstance(err, ContextOverflowError):
+        return False
+    if isinstance(err, ConnectionResolutionError):
         return False
     # Lazy: agent_model_params can import this module; keep duck-typed.
     if type(err).__name__ == "AgentModelParamsValidationError":

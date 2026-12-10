@@ -1,0 +1,44 @@
+name: AppFactory-ci
+
+services:
+  garm:
+    image: ghcr.io/cloudbase/garm:v0.2.1@sha256:5ccdc29c31084ed4f30ec85e09a57b5105cf3dcc5fa8c1aba9e68de461e7e635
+    init: true
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - garm-data:/var/lib/garm
+      - garm-cli-data:/root/.local/share/garm-cli
+      - type: bind
+        source: ${GARM_CONFIG_FILE:?Set GARM_CONFIG_FILE}
+        target: /etc/garm/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GARM_PROVIDER_CONFIG_FILE:?Set GARM_PROVIDER_CONFIG_FILE}
+        target: /etc/garm/docker-provider.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GARM_DOCKER_PROVIDER_BINARY:?Set GARM_DOCKER_PROVIDER_BINARY}
+        target: /opt/garm/providers.d/garm-provider-docker
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GARM_APP_KEY_FILE:?Set GARM_APP_KEY_FILE}
+        target: /run/secrets/garm-app.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+volumes:
+  garm-data:
+  garm-cli-data:

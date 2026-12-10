@@ -1,11 +1,7 @@
 # Jaeger (all-in-one) for the inner-cluster (node20) lab stand — owned by deploy-jaeger-inner.yml.
 #
-# Distinct from .github/workflows/deploy-jaeger.yml, which deploys Jaeger to the EXTERNAL K3s
-# cluster (kubectl + Authelia ingress on a public FQDN). This is the local stand: one all-in-one
-# container attached to the lab-local `AppFactory-lab_internal` network, so the backend containers
-# reach it at http://jaeger:4318/v1/traces (OTLP HTTP — see src/telemetry/tracer.py). A separate
-# Caddy gateway exposes only authenticated POST /v1/traces on the host; Jaeger's own OTLP port
-# remains private. The UI bind is configured independently and must stay on the LAN or loopback.
+# Backends on the shared network use Jaeger directly; outside emitters must use
+# the authenticated Caddy gateway. Keep Jaeger's own OTLP port private.
 #
 # Storage is in-memory, bounded by MEMORY_MAX_TRACES: right for a lab where only recent traces
 # matter, but traces are lost on restart. All ${VARS} are supplied by the workflow with defaults.

@@ -25,7 +25,6 @@ async def deploy_from_artifacts_prod(
     project_id: str,
     shared_context,
     event_emitter,
-    container_manager,
     deploy_slug: Optional[str] = None,
     target_namespace: Optional[str] = None,
     deploy_spec: Optional[Dict[str, Any]] = None,
@@ -115,7 +114,6 @@ async def deploy_from_artifacts_prod(
         build_res = await _build_from_artifacts(
             project_id=project_id,
             deployment_id=deployment_id,
-            container_manager=container_manager,
             deploy_spec=deploy_spec,
             storage=storage,
         )
@@ -427,6 +425,8 @@ async def deploy_static_demo_prod(
         )
         image_ref = build_res.get("image_ref")
         deployment["image_ref"] = image_ref
+        if build_res.get("steps") is not None:
+            deployment["build_steps"] = build_res.get("steps")
         if not build_res.get("ok"):
             diag = build_res.get("diagnostics") or {}
             deployment["status"] = "failed"
@@ -643,12 +643,12 @@ async def teardown_deployment_prod(
     """Teardown a previously created prod static demo deployment.
 
     Prod-capable helper that deletes the K8s Deployment/Service/Ingress
-    using ProdK8sDeployHelper and updates SharedContext + deploy events.
+    using ProdK8sDeployHelper and updates the deployments collection + deploy events.
     """
     if os.getenv("DEPLOY_AGENT_PROD_ENABLED", "false").lower() != "true":
         raise RuntimeError("Deploy Agent prod pipeline disabled")
 
-    deployments = shared_context.get("deployments", [])
+    deployments = (await shared_context.load_deploy_state())["deployments"]
     target: Optional[Dict[str, Any]] = None
     for d in deployments:
         if isinstance(d, dict) and d.get("deployment_id") == deployment_id:

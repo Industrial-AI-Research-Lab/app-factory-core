@@ -1,0 +1,119 @@
+# Docker registry of Hetzner production. Dev, staging and new environments use registry.yaml.
+#
+# Production keeps the names it was created with: dind's --insecure-registry=docker-registry:5000
+# (infra/helm/AppFactory/values.yaml) and the app-image push default (src/deploy/build_helpers.py)
+# resolve Service docker-registry in namespace AppFactory. TLS comes from the wildcard secret
+# AppFactory-tls (*.AppFactory.example.com), so there is no Certificate here.
+# Secrets are made by hand and stay out of git: registry-htpasswd (key htpasswd) and
+# registry-http-secret (key secret). A placeholder Secret applied over them would lock CI out.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: registry-data
+  namespace: AppFactory
+# local-path creates the volume with reclaim policy Delete. Patch it to Retain after the first bind,
+# so that deleting this claim keeps the images on disk:
+#   kubectl patch pv "$(kubectl -n AppFactory get pvc registry-data -o jsonpath='{.spec.volumeName}')" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+  storageClassName: local-path
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: docker-registry
+  namespace: AppFactory
+  labels:
+    app: docker-registry
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: docker-registry
+  # Recreate, so a rollout never runs two registry processes on one volume.
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: docker-registry
+    spec:
+      containers:
+      - name: registry
+        image: registry:2
+        env:
+        - name: REGISTRY_AUTH
+          value: htpasswd
+        - name: REGISTRY_AUTH_HTPASSWD_REALM
+          value: Registry Realm
+        - name: REGISTRY_AUTH_HTPASSWD_PATH
+          value: /auth/htpasswd
+        - name: REGISTRY_HTTP_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: registry-http-secret
+              key: secret
+        - name: REGISTRY_STORAGE_DELETE_ENABLED
+          value: "true"
+        ports:
+        - containerPort: 5000
+        volumeMounts:
+        - name: auth
+          mountPath: /auth
+          readOnly: true
+        - name: data
+          mountPath: /var/lib/registry
+      volumes:
+      - name: auth
+        secret:
+          secretName: registry-htpasswd
+      - name: data
+        persistentVolumeClaim:
+          claimName: registry-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: docker-registry
+  namespace: AppFactory
+  labels:
+    app: docker-registry
+spec:
+  selector:
+    app: docker-registry
+  ports:
+  - name: http
+    port: 5000
+    protocol: TCP
+    targetPort: 5000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: registry
+  namespace: AppFactory
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+spec:
+  ingressClassName: traefik
+  tls:
+  - hosts:
+    - registry.AppFactory.example.com
+    secretName: AppFactory-tls
+  rules:
+  - host: registry.AppFactory.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: docker-registry
+            port:
+              number: 5000

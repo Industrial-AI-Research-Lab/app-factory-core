@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
+from utils.project_paths import strip_project_path_prefixes
+
 
 def normalize_deploy_spec(spec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if not isinstance(spec, dict):
@@ -31,7 +33,7 @@ def normalize_deploy_spec(spec: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
         for k, v in extra_files.items():
             if not isinstance(k, str) or not isinstance(v, str):
                 continue
-            kk = k.replace("\\", "/").lstrip("./")
+            kk = strip_project_path_prefixes(k)
             if not kk:
                 continue
             cleaned[kk] = v

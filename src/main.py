@@ -10,6 +10,7 @@ import sys
 import logging
 from pathlib import Path
 from dotenv import load_dotenv
+from utils.console_output import configure_console_output
 
 # Load environment variables
 load_dotenv(dotenv_path=Path(__file__).resolve().with_name(".env"))
@@ -17,6 +18,7 @@ load_dotenv(dotenv_path=Path(__file__).resolve().with_name(".env"))
 
 def main():
     """Start the AppFactory API server"""
+    configure_console_output()
     host = os.getenv("API_HOST", "0.0.0.0")
     port = int(os.getenv("API_PORT", "8000"))
     debug = os.getenv("DEBUG", "true").lower() == "true"

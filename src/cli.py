@@ -4,23 +4,26 @@ CLI for testing AppFactory without UI
 Quick way to test the orchestration system.
 """
 
+import argparse
 import asyncio
-import sys
 from dotenv import load_dotenv
 
 from storage.mongo_backend import MongoStorageBackend
+from storage.shared_s3_client import close_shared_s3_clients
 from llm.client import LLMClient
 from tools.tool_registry import ToolRegistry
 from tools.mcp_executor import MCPToolExecutor
 from events.emitter import EventEmitter
 from orchestration.orchestrator import Orchestrator
+import research
+from orchestration.project_workflow import resolve_project_workflow
 from config.agent_loader import load_agents_from_db
-from sandbox.container_manager import ContainerManager
+from sandbox.factory import build_container_manager, sandbox_enabled
 from config.seed import seed_run_configurations
 import os
 
 
-async def main(user_prompt: str):
+async def main(user_prompt: str, workflow_id: str):
     """
     Run a project through the orchestration system.
     
@@ -40,6 +43,11 @@ async def main(user_prompt: str):
         enable_transactions=os.getenv("MONGODB_ENABLE_TRANSACTIONS", "true").lower() == "true"
     )
     await storage.initialize()
+    # A CLI project has no tenant, so its run finds a workflow name only among __system__ ones.
+    if await resolve_project_workflow(storage, workflow_id, "") is None:
+        print(f"❌ Workflow '{workflow_id}' not found. Pass its id, or the name of a __system__ workflow.")
+        await storage.close()
+        return
     await seed_run_configurations(storage)
 
     llm_client = LLMClient(model_config_storage=storage)
@@ -57,14 +65,12 @@ async def main(user_prompt: str):
         data = event.get("data", {})
         env_id = data.get("environment_id")
         print(f"🐳 [container_created] environment_id={env_id}")
-        if env_id:
-            print(f"   Tip: container-use log {env_id}")
     
     def print_tool_event(event):
         data = event.get("data", {})
         tool_id = data.get("tool_id")
         result = data.get("result", {}) or {}
-        status = result.get("status")
+        status = data.get("status") or result.get("status")
         exit_code = result.get("exit_code")
         print(f"🛠️ [tool_executed] tool_id={tool_id} status={status if status is not None else exit_code}")
         # Truncate noisy output
@@ -85,13 +91,10 @@ async def main(user_prompt: str):
     event_emitter.register_callback("tool_executed", print_tool_event)
     
     # Initialize container manager
-    container_enabled = os.getenv("CONTAINER_USE_ENABLED", "true").lower() == "true"
-    container_cli_path = os.getenv("CONTAINER_USE_CLI_PATH", "cu")
-    repositories_root = os.getenv("REPOSITORIES_ROOT", r"C:\\work\\repositories")
-    container_manager = ContainerManager(
-        cli_path=container_cli_path,
+    container_enabled = sandbox_enabled()
+    container_manager = build_container_manager(
         enabled=container_enabled,
-        repositories_root=repositories_root,
+        storage=storage,
     )
     
     # Initialize MCP executor
@@ -99,7 +102,7 @@ async def main(user_prompt: str):
     
     print(f"🐳 Container execution: {'ENABLED' if container_enabled else 'DISABLED (simulated)'}")
     
-    # Create orchestrator
+    research.install()
     orchestrator = Orchestrator(
         storage_backend=storage,
         llm_client=llm_client,
@@ -143,19 +146,15 @@ async def main(user_prompt: str):
     print(f"📝 User prompt: {user_prompt}")
     print()
     
-    project_id = await orchestrator.start_project(user_prompt)
+    project_id = await orchestrator.start_project(user_prompt, workflow_id=workflow_id)
     print(f"🆔 Project ID: {project_id}")
     print()
     # Echo container environment ID for convenience
     try:
         status = await container_manager.get_container_status(project_id)
         env_id = status.get("environment_id") if isinstance(status, dict) else None
-        repo_path = status.get("repo_path") if isinstance(status, dict) else None
         if env_id:
             print(f"🐳 Environment ID: {env_id}")
-            print(f"   View logs: container-use log {env_id}")
-        if repo_path:
-            print(f"📁 Repo Path: {repo_path}")
     except Exception:
         pass
     
@@ -238,17 +237,17 @@ async def main(user_prompt: str):
     # Cleanup
     if container_manager:
         await container_manager.close_all(keep_for_review=True)
+    await close_shared_s3_clients()
     await storage.close()
     print("\n✅ Done!")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python -m cli \"Your project description\"")
-        print()
-        print("Example:")
-        print('  python -m cli "Create a simple REST API with FastAPI"')
-        sys.exit(1)
-    
-    user_prompt = " ".join(sys.argv[1:])
-    asyncio.run(main(user_prompt))
+    parser = argparse.ArgumentParser(
+        prog="python -m cli",
+        epilog='Example: python -m cli --workflow my_workflow "Create a simple REST API with FastAPI"',
+    )
+    parser.add_argument("--workflow", required=True, help="workflow id, or the name of a __system__ workflow")
+    parser.add_argument("prompt", nargs="+", help="project description")
+    args = parser.parse_args()
+    asyncio.run(main(" ".join(args.prompt), args.workflow))

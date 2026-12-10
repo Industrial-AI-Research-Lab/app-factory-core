@@ -10,6 +10,7 @@ import re
 import logging
 
 from storage.artifact_store import ArtifactStore
+from utils.project_paths import strip_project_path_prefixes
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,7 @@ async def analyze_and_repair(
     diagnostics: Dict[str, Any],
     attempt: int,
     storage=None,
+    agent_id: Optional[str] = None,
 ) -> Tuple[bool, bool]:
     """Use LLM to analyze failure and generate repair actions.
     
@@ -125,7 +127,9 @@ async def analyze_and_repair(
                     r.get("action"), r.get("path", "n/a"), 
                     len(r.get("content", "")) if r.get("content") else 0)
 
-    applied, delegate = await apply_repairs(project_id, artifact_store, artifacts, repairs)
+    applied, delegate = await apply_repairs(
+        project_id, artifact_store, artifacts, repairs, agent_id=agent_id
+    )
     # When repairs actually changed artifacts, force needs_delegation=True so the
     # orchestrator's retry loop at orchestrator.py:1118-1129 re-enters
     # deploy_agent.execute_task() and rebuilds/redeploys with the new artifacts.
@@ -150,6 +154,7 @@ async def apply_repairs(
     artifact_store: Optional[ArtifactStore],
     artifacts: List[Dict],
     repairs: List[Dict],
+    agent_id: Optional[str] = None,
 ) -> tuple:
     """Apply repair actions. Returns (applied_any, needs_delegation)."""
     applied_any = False
@@ -180,7 +185,7 @@ async def apply_repairs(
             content = repair.get("content")
             if path and content:
                 applied_any = await _replace_artifact(
-                    project_id, artifact_store, artifacts, path, content
+                    project_id, artifact_store, artifacts, path, content, agent_id=agent_id
                 ) or applied_any
 
         elif action == "add_artifact":
@@ -188,7 +193,7 @@ async def apply_repairs(
             content = repair.get("content")
             if path and content:
                 applied_any = await _add_artifact(
-                    project_id, artifact_store, artifacts, path, content
+                    project_id, artifact_store, artifacts, path, content, agent_id=agent_id
                 ) or applied_any
 
     return applied_any, needs_delegation
@@ -333,12 +338,17 @@ async def _remove_artifact(
     return False
 
 
+def _repair_creator(agent_id: Optional[str]) -> Dict[str, Any]:
+    return {"kind": "agent", "agent_id": agent_id, "tool": "analyze_and_repair"}
+
+
 async def _replace_artifact(
     project_id: str,
     artifact_store: Optional[ArtifactStore],
     artifacts: list,
     path: str,
     content: str,
+    agent_id: Optional[str] = None,
 ) -> bool:
     """Replace content of an existing artifact."""
     if artifact_store is None:
@@ -351,7 +361,9 @@ async def _replace_artifact(
 
     try:
         stored_path = _resolve_existing_path(artifacts, path)
-        result = await artifact_store.save_file(project_id, stored_path, content)
+        result = await artifact_store.save_file(
+            project_id, stored_path, content, creator=_repair_creator(agent_id)
+        )
         if result.get("status") in {"created", "updated"}:
             _upsert_local_artifact(artifacts, stored_path, content)
             return True
@@ -371,6 +383,7 @@ async def _add_artifact(
     artifacts: list,
     path: str,
     content: str,
+    agent_id: Optional[str] = None,
 ) -> bool:
     """Add a new artifact."""
     if artifact_store is None:
@@ -383,7 +396,9 @@ async def _add_artifact(
 
     try:
         stored_path = _resolve_existing_path(artifacts, path)
-        result = await artifact_store.save_file(project_id, stored_path, content)
+        result = await artifact_store.save_file(
+            project_id, stored_path, content, creator=_repair_creator(agent_id)
+        )
         if result.get("status") in {"created", "updated"}:
             _upsert_local_artifact(artifacts, stored_path, content)
             return True
@@ -399,7 +414,7 @@ async def _add_artifact(
 
 def _normalize_path(path: str) -> str:
     """Normalize artifact paths for matching."""
-    return (path or "").replace("\\", "/").lower().lstrip("./")
+    return strip_project_path_prefixes(path or "").lower()
 
 
 def _is_dockerfile_path(path: str) -> bool:
@@ -446,9 +461,9 @@ def _extract_error_files(error_text: str, artifact_paths: List[str]) -> List[str
         for match in re.finditer(pattern, error_text):
             path = match.group(1)
             # Normalize and try to match against artifacts
-            norm = path.replace("\\", "/").lstrip("./")
+            norm = strip_project_path_prefixes(path)
             for ap in artifact_paths:
-                ap_norm = ap.replace("\\", "/").lstrip("./")
+                ap_norm = strip_project_path_prefixes(ap)
                 if ap_norm == norm or ap_norm.endswith("/" + norm) or norm.endswith("/" + ap_norm):
                     if ap not in found:
                         found.append(ap)
