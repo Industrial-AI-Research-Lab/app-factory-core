@@ -27,6 +27,7 @@ class SpendRecorder:
         units: dict[str, int],
         charge: Charge,
         *,
+        charge_op_id: str | None = None,
         cancelled: bool = False,
     ) -> str:
         entry = SpendEntry(
@@ -42,6 +43,7 @@ class SpendRecorder:
             amount_usd=charge.usd,
             usd_per_credit=profile.usd_per_credit,
             rate_source=profile.rate_source,
+            charge_op_id=charge_op_id,
             cancelled=cancelled,
         )
         try:
@@ -67,6 +69,14 @@ class SpendRecorder:
             charge.usd,
             cancelled,
         )
+        if scope.run_id:
+            from orchestration.spend_control import notify_spend_recorded
+
+            await notify_spend_recorded(
+                self._storage,
+                project_id=scope.project_id,
+                run_id=scope.run_id,
+            )
         return row["_id"]
 
     async def finish(
@@ -85,7 +95,9 @@ class SpendRecorder:
     ) -> BatchOutcome:
         # The ledger goes first: the provider has charged already, so a lost
         # artifact must not also lose the spend.
-        entry_id = await self.record(scope, profile, kind, units, charge)
+        entry_id = await self.record(
+            scope, profile, kind, units, charge, charge_op_id=request_id
+        )
         try:
             saved = await save_artifact(
                 self._storage,

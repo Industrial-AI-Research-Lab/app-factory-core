@@ -16,14 +16,15 @@ import os
 import re
 import time
 import asyncio
+import uuid
 from dataclasses import replace
 from contextvars import ContextVar
 from functools import wraps
 import inspect
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 import httpx
-from openai import AsyncOpenAI, BadRequestError
+from openai import APIStatusError, AsyncOpenAI, BadRequestError
 from telemetry.tracer import get_tracer
 
 from llm.agent_model_params import (
@@ -32,12 +33,15 @@ from llm.agent_model_params import (
     resolve_model_config,
     validate_model_params_against_config,
 )
+from llm.bifrost_route_receipt import route_receipt_from_headers
+from llm.model_pricing import calculate_call_cost, reported_call_cost
 from llm.errors import (
     ContextOverflowError,
     StructuredOutputRejectedError,
     context_overflow_from_bad_request,
 )
 from llm.connection_profile import current_connection_profile, route_each_model_call
+from llm.spend import record_llm_spend
 from llm.bifrost_endpoint import connection_catalog_source_is_current
 from llm.providers.registry import get_provider_adapter
 from llm.response_cache import cache_outcome
@@ -45,6 +49,7 @@ from llm.tenant_endpoint_policy import tenant_http_client
 from llm.model_config import get_model_registry
 from llm.reasoning_signals import ReasoningTally
 from llm.request_policy import (
+    DefaultTemperature,
     UNSET,
     TemperatureInput,
     resolve_temperature_input,
@@ -59,6 +64,52 @@ except Exception:  # pragma: no cover - optional dep
         CLIENT = object()
 
 logger = logging.getLogger(__name__)
+
+
+_MODEL_DATE_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+
+
+def _normalize_model_id(
+    model: str,
+    *,
+    bifrost_provider: Optional[str] = None,
+    strip_date: bool = False,
+) -> str:
+    name = model
+    if bifrost_provider:
+        prefix = f"{bifrost_provider}/"
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+    name = name.rsplit("/", 1)[-1]
+    if strip_date:
+        name = _MODEL_DATE_SUFFIX.sub("", name)
+    return name
+
+
+def is_model_substituted(
+    requested_model: str,
+    served_model: Optional[str],
+    *,
+    bifrost_provider: Optional[str] = None,
+) -> bool:
+    """Provider prefixes are ignored on both sides. A dated snapshot suffix on the
+    served model is ignored only when the request itself has no date, so
+    ``gpt-4o-mini`` matches ``gpt-4o-mini-2024-07-18``, but two different dated
+    snapshots stay distinct.
+    """
+    if not served_model:
+        return False
+    requested = _normalize_model_id(
+        requested_model, bifrost_provider=bifrost_provider
+    )
+    strip_served_date = _MODEL_DATE_SUFFIX.search(requested) is None
+    served = _normalize_model_id(
+        served_model,
+        bifrost_provider=bifrost_provider,
+        strip_date=strip_served_date,
+    )
+    return requested != served
+
 
 # Per-chunk LLM stream logging. Off by default — chunks are very high volume
 # (one per ~10ms during text streaming). Set LOG_LLM_CHUNKS=true in the env to
@@ -77,25 +128,179 @@ def _log_cache_outcome(model: Any, cache: Optional[Dict[str, Any]]) -> None:
         )
 
 
+def _normalized_usage(usage: Any, *, responses_api: bool = False) -> dict[str, Any]:
+    def value(name: str) -> Any:
+        return usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+
+    input_tokens = value("input_tokens" if responses_api else "prompt_tokens")
+    output_tokens = value("output_tokens" if responses_api else "completion_tokens")
+    total_tokens = value("total_tokens")
+    if total_tokens is None and isinstance(input_tokens, int) and isinstance(output_tokens, int):
+        total_tokens = input_tokens + output_tokens
+    normalized = {
+        "prompt_tokens": input_tokens,
+        "completion_tokens": output_tokens,
+        "total_tokens": total_tokens,
+    }
+    cost = reported_call_cost(usage)
+    if cost is not None:
+        normalized["cost"] = {"total_cost": cost}
+    return normalized
+
+
+class ImageGenerationResult(NamedTuple):
+    request_id: str
+    served_model: str
+    images: List[str]
+    connection_provider: str
+    text: str = ""
+
+
+class ImageGenerationOutcomeUnknown(Exception):
+    """Paid image call may have been charged; do not retry."""
+
+
+_SAFE_IMAGE_HTTP_STATUSES = frozenset({400, 401, 403, 404, 422, 429})
+
+
+def _api_status_nested_unsafe_image_code(exc: APIStatusError) -> bool:
+    body = getattr(exc, "body", None)
+    nested = body.get("error") if isinstance(body, dict) else None
+    candidates = []
+    if isinstance(nested, dict):
+        candidates.append(nested.get("code"))
+    if isinstance(body, dict):
+        candidates.append(body.get("code"))
+    candidates.append(getattr(exc, "code", None))
+    for raw in candidates:
+        text = str(raw or "").strip()
+        if not text.isdigit():
+            continue
+        try:
+            nested_code = int(text)
+        except (TypeError, ValueError):
+            continue
+        if nested_code not in _SAFE_IMAGE_HTTP_STATUSES:
+            return True
+    return False
+
+
+def _is_safe_image_gateway_retry(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, httpx.ConnectError) and not isinstance(
+            cur, (httpx.ConnectTimeout, httpx.ReadTimeout)
+        ):
+            return True
+        if isinstance(cur, APIStatusError):
+            try:
+                code = int(getattr(cur, "status_code", None) or 0)
+            except (TypeError, ValueError):
+                return False
+            if code not in _SAFE_IMAGE_HTTP_STATUSES:
+                return False
+            if code == 400 and _api_status_nested_unsafe_image_code(cur):
+                return False
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
+def _message_from_image_choices(choices: Any) -> Any:
+    if not isinstance(choices, list) or not choices:
+        raise ImageGenerationOutcomeUnknown("image response choices missing or empty")
+    first = choices[0]
+    if isinstance(first, dict):
+        if "message" not in first:
+            raise ImageGenerationOutcomeUnknown("image response choice has no message")
+        message = first.get("message")
+    elif not hasattr(first, "message"):
+        raise ImageGenerationOutcomeUnknown("image response choice has no message")
+    else:
+        message = getattr(first, "message", None)
+    if message is None:
+        raise ImageGenerationOutcomeUnknown("image response choice has no message")
+    return message
+
+
+def _text_from_message(message: Any) -> str:
+    if isinstance(message, dict):
+        content = message.get("content")
+    else:
+        content = getattr(message, "content", None)
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for part in content:
+        text = part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+        if isinstance(text, str) and text.strip():
+            parts.append(text.strip())
+    return "\n".join(parts)
+
+
+def _image_data_urls_from_message(message: Any) -> List[str]:
+    if message is None:
+        return []
+    if isinstance(message, dict):
+        raw_images = message.get("images")
+    else:
+        extra = getattr(message, "model_extra", None) or {}
+        raw_images = extra.get("images") if isinstance(extra, dict) else None
+        if raw_images is None:
+            raw_images = getattr(message, "images", None)
+    if not isinstance(raw_images, list):
+        return []
+    urls: List[str] = []
+    for item in raw_images:
+        url = None
+        if isinstance(item, dict):
+            image_url = item.get("image_url")
+            if isinstance(image_url, dict):
+                url = image_url.get("url")
+            elif isinstance(image_url, str):
+                url = image_url
+        else:
+            image_url = getattr(item, "image_url", None)
+            if isinstance(image_url, dict):
+                url = image_url.get("url")
+            elif image_url is not None:
+                url = getattr(image_url, "url", None)
+        if isinstance(url, str) and url.startswith("data:") and "," in url:
+            urls.append(url)
+    return urls
+
+
 def _borrow_cached_clients(method):
     if inspect.isasyncgenfunction(method):
         @wraps(method)
         async def generator(self, *args, **kwargs):
+            route_token = self._route_receipt.set(None)
             token, borrowed = self._begin_client_borrow()
             try:
                 async for item in method(self, *args, **kwargs):
                     yield item
             finally:
-                await self._end_client_borrow(token, borrowed)
+                try:
+                    await self._end_client_borrow(token, borrowed)
+                finally:
+                    self._route_receipt.reset(route_token)
         return generator
 
     @wraps(method)
     async def wrapper(self, *args, **kwargs):
+        route_token = self._route_receipt.set(None)
         token, borrowed = self._begin_client_borrow()
         try:
             return await method(self, *args, **kwargs)
         finally:
-            await self._end_client_borrow(token, borrowed)
+            try:
+                await self._end_client_borrow(token, borrowed)
+            finally:
+                self._route_receipt.reset(route_token)
     return wrapper
 
 
@@ -136,26 +341,19 @@ class LLMClient:
         self.bifrost_vk = os.getenv("BIFROST_VK")
         self.bifrost_url = os.getenv("BIFROST_URL", "http://localhost:8080/v1")
         self.bifrost_provider = os.getenv("BIFROST_PROVIDER", "openrouter")
+        self._fallback_models_explicit = (
+            fallback_models is not None or "BIFROST_FALLBACK_MODELS" in os.environ
+        )
         
-        # Fallback models from env or defaults. Distinguish "the env var is
-        # not set at all" (use the hardcoded convenience default) from "it's
-        # set to an empty string" (fallback explicitly disabled) — the old
-        # `elif os.getenv(...)` truthiness check treated both the same way,
-        # so BIFROST_FALLBACK_MODELS="" silently re-enabled the hardcoded
-        # gpt-5-mini→gpt-4o fallback instead of disabling it. That masked
-        # real provider failures behind a silently substituted model with no
-        # trace anywhere in our own logs (Bifrost itself still reports it via
-        # x-bifrost-resolved-model / routing_info, but nothing here reads it).
-        if fallback_models:
-            self.fallback_models = fallback_models
+        if fallback_models is not None:
+            self.fallback_models = list(fallback_models)
         elif "BIFROST_FALLBACK_MODELS" in os.environ:
             raw = os.environ["BIFROST_FALLBACK_MODELS"].strip()
             self.fallback_models = (
                 [m.strip() for m in raw.split(",") if m.strip()] if raw else []
             )
         else:
-            # Default fallback models: use valid OpenRouter model IDs
-            self.fallback_models = ["openrouter/openai/gpt-5-mini", "openrouter/openai/gpt-4o"]
+            self.fallback_models = []
         
         # Cache for override clients to avoid resource leaks
         self._override_clients: Dict[tuple, AsyncOpenAI] = {}
@@ -163,6 +361,9 @@ class LLMClient:
         self._retired_clients: Dict[int, AsyncOpenAI] = {}
         self._borrowed_clients: ContextVar[dict[int, AsyncOpenAI] | None] = ContextVar(
             f"llm_client_borrowed_{id(self)}", default=None
+        )
+        self._route_receipt: ContextVar[dict | None] = ContextVar(
+            f"llm_route_receipt_{id(self)}", default=None
         )
         
         # Configure default client
@@ -175,6 +376,26 @@ class LLMClient:
                 logger.error(f"❌ Bifrost enabled but client is None - BIFROST_VK={vk_status}")
         # Tracing
         self.tracer = get_tracer()
+
+    async def _record_run_spend(
+        self,
+        *,
+        response_id: Optional[str],
+        usage: Any,
+        requested_model: Optional[str] = None,
+        served_model: Optional[str] = None,
+    ) -> None:
+        substituted = is_model_substituted(
+            requested_model or "",
+            served_model,
+            bifrost_provider=getattr(self, "bifrost_provider", None),
+        )
+        await record_llm_spend(
+            response_id=response_id,
+            usage=usage,
+            model=served_model or requested_model,
+            model_substituted=substituted,
+        )
     
     def _get_or_create_client(self, api_key_override: Optional[str] = None) -> Optional[AsyncOpenAI]:
         """
@@ -280,6 +501,8 @@ class LLMClient:
             async def strip_authorization(request: httpx.Request) -> None:
                 request.headers.pop("authorization", None)
             http_client.event_hooks["request"].append(strip_authorization)
+        if profile.provider_type == "bifrost":
+            http_client.event_hooks["response"].append(self._record_bifrost_response)
         return AsyncOpenAI(
             api_key=profile.api_key if not adapter.strips_authorization else "bifrost",
             base_url=adapter.normalize_base_url(profile),
@@ -290,9 +513,69 @@ class LLMClient:
         profile = current_connection_profile()
         return profile.provider_type == "bifrost" if profile else self.use_bifrost
 
+    async def _record_bifrost_response(self, response: httpx.Response) -> None:
+        self._route_receipt.set(route_receipt_from_headers(response.headers))
+
+    def _confirmed_route_metadata(self) -> dict:
+        return dict(self._route_receipt.get() or {}) if self._uses_bifrost() else {}
+
+    async def _confirmed_route_cost(self, usage: Any) -> float | None:
+        receipt = self._confirmed_route_metadata()
+        route = receipt.get("actual_route")
+        profile = current_connection_profile()
+        if (
+            not route or usage is None
+            or (profile is not None and profile.slug != "system")
+        ):
+            return None
+        reported = reported_call_cost(usage)
+        if reported is not None:
+            return reported
+        storage = self.model_config_storage
+        if storage is None:
+            return None
+        try:
+            status = await storage.db.system_info.find_one({"_id": "llm_system_catalog"})
+            generation = status.get("active_catalog_generation") if status else None
+            if not generation or status.get("catalog_stale"):
+                return None
+            rows = await storage.tenant_llm_connection_store.get_catalog_generation_matches(
+                "__system__", "system", generation, route
+            )
+            if len(rows) != 1:
+                return None
+
+            def token_count(*names):
+                for name in names:
+                    value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+                    if value is not None:
+                        return value
+                return None
+
+            return calculate_call_cost(
+                rows[0].get("provider_input_price"),
+                rows[0].get("provider_output_price"),
+                token_count("prompt_tokens", "input_tokens"),
+                token_count("completion_tokens", "output_tokens"),
+            )
+        except Exception:
+            logger.warning(
+                "[LLM_COST] route_cost=unavailable route=%s", route, exc_info=True
+            )
+            return None
+
     def _active_fallback_models(self):
         profile = current_connection_profile()
-        return profile.fallback_models if profile and profile.fallback_models is not None else self.fallback_models
+        if profile and profile.fallback_models is not None:
+            return profile.fallback_models
+        if (
+            profile is not None
+            and profile.slug != "system"
+            and profile.provider_type == "bifrost"
+            and not self._fallback_models_explicit
+        ):
+            return ["openrouter/openai/gpt-5-mini", "openrouter/openai/gpt-4o"]
+        return self.fallback_models
     
     def _create_client(self, api_key_override: Optional[str] = None) -> Optional[AsyncOpenAI]:
         """
@@ -326,7 +609,7 @@ class LLMClient:
 
             http_client = httpx.AsyncClient(
                 headers={"x-bf-vk": vk},
-                event_hooks={"request": [preprocess_request]},
+                event_hooks={"request": [preprocess_request], "response": [self._record_bifrost_response]},
             )
             return AsyncOpenAI(
                 api_key="bifrost",  # Required by SDK, actual auth via x-bf-vk header
@@ -381,6 +664,7 @@ class LLMClient:
                     model,
                     storage=self.model_config_storage,
                     connection_catalog=[dict(profile.catalog_row)],
+                    system_bifrost=profile.slug == "system" and profile.provider_type == "bifrost",
                 )
             store = getattr(self.model_config_storage, "tenant_llm_connection_store", None)
             if store is not None:
@@ -402,6 +686,7 @@ class LLMClient:
                     model,
                     storage=self.model_config_storage,
                     connection_catalog=rows,
+                    system_bifrost=profile.slug == "system" and profile.provider_type == "bifrost",
                 )
         return await resolve_model_config(
             model,
@@ -411,11 +696,23 @@ class LLMClient:
     async def _resolve_temperature_policy(
         self,
         model: str,
-        requested_temperature: Optional[float],
+        requested_temperature: TemperatureInput = UNSET,
     ):
-        """Resolve one catalog-aware temperature policy for every transport."""
         config = await self._resolve_model_config(model)
-        effective_temperature = config.resolve_temperature(requested_temperature)
+        selected_temperature = resolve_temperature_input(
+            requested_temperature, default_temperature=self.default_temperature,
+        )
+        effective_temperature = config.resolve_temperature(selected_temperature)
+        profile = current_connection_profile()
+        if (
+            profile is not None
+            and profile.slug == "system"
+            and profile.provider_type == "bifrost"
+            and config.supports_temperature is not True
+            and config.force_temperature is None
+            and (requested_temperature is UNSET or isinstance(requested_temperature, DefaultTemperature))
+        ):
+            effective_temperature = None
         if requested_temperature != effective_temperature:
             logger.info(
                 "[MODEL_CONFIG] model=%s requested_temperature=%s "
@@ -563,6 +860,66 @@ class LLMClient:
             return model
 
         return f"{provider_prefix}{model}"
+
+    @route_each_model_call
+    @_borrow_cached_clients
+    async def generate_image(
+        self,
+        model: Optional[str],
+        *,
+        image_model: str,
+        prompt: str,
+    ) -> "ImageGenerationResult":
+        """Writes no LLM spend row: the caller records one ``kind=image`` row,
+        so the call is not charged twice."""
+        client = self._get_or_create_client()
+        if not client:
+            raise ValueError("OpenAI API key or BIFROST_VK not provided")
+        profile = current_connection_profile()
+        connection_provider = profile.provider_type if profile else "image"
+        provider = (os.getenv("IMAGE_GEN_PROVIDER") or "").strip()
+        model_name = (
+            f"{provider}/{image_model}"
+            if provider
+            else self._format_model_name(image_model)
+        )
+        # Paid call: AsyncOpenAI retries 429/5xx by default; one gateway 200 is one charge.
+        try:
+            raw = await client.with_options(max_retries=0).chat.completions.with_raw_response.create(
+                model=model_name,
+                messages=[{"role": "user", "content": prompt}],
+                extra_body={"modalities": ["image", "text"]},
+                timeout=120.0,
+            )
+        except Exception as exc:
+            if _is_safe_image_gateway_retry(exc):
+                raise
+            raise ImageGenerationOutcomeUnknown(
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        try:
+            body = raw.parse()
+            message = _message_from_image_choices(getattr(body, "choices", None))
+        except ImageGenerationOutcomeUnknown:
+            raise
+        except Exception as exc:
+            raise ImageGenerationOutcomeUnknown(
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        header_id = ""
+        headers = getattr(raw, "headers", None)
+        if headers is not None:
+            header_id = str(headers.get("x-request-id") or "").strip()
+        body_id = str(getattr(body, "id", None) or "").strip()
+        request_id = header_id or body_id or f"image-local-{uuid.uuid4().hex}"
+        served_model = str(getattr(body, "model", None) or model_name)
+        return ImageGenerationResult(
+            request_id=request_id,
+            served_model=served_model,
+            images=_image_data_urls_from_message(message),
+            connection_provider=connection_provider,
+            text=_text_from_message(message),
+        )
 
     @staticmethod
     def _merge_extra_body(
@@ -767,21 +1124,17 @@ class LLMClient:
         try:
             # Determine model and temperature
             selected_model = model or self.default_model
-            selected_temperature = resolve_temperature_input(
-                temperature,
-                default_temperature=self.default_temperature,
-            )
+            selected_temperature = temperature
             
             # Get model config and apply model-specific parameters
-            model_config = await self._resolve_model_config(selected_model)
+            model_config, effective_temperature = await self._resolve_temperature_policy(
+                selected_model, selected_temperature
+            )
             config_params = model_config.get_request_params(
                 requested_reasoning=reasoning,
-                requested_temperature=selected_temperature,
+                requested_temperature=effective_temperature,
             )
             
-            # Absence now only means the caller didn't request a temperature
-            # at all (requested_temperature was None) — catalog-unsupported
-            # models still get their value sent; see resolve_temperature().
             selected_temperature = config_params.get("temperature")
             
             # Merge extra_body from config into kwargs
@@ -960,6 +1313,12 @@ class LLMClient:
                 except Exception:
                     pass
             
+            await self._record_run_spend(
+                response_id=response_id,
+                usage=usage,
+                requested_model=model_name,
+                served_model=served_model or resp_model or None,
+            )
             # Return content, tool calls, and reasoning
             return {
                 "content": content,
@@ -970,6 +1329,10 @@ class LLMClient:
                 "param_downgrade": param_downgrade,  # Set if temperature/reasoning_effort got stripped and retried
                 "response_id": response_id,
                 "cache": cache,
+                "requested_route": model_name,
+                "response_model": served_model,
+                "cost_usd": await self._confirmed_route_cost(usage),
+                **self._confirmed_route_metadata(),
             }
 
             
@@ -1011,10 +1374,7 @@ class LLMClient:
         try:
             # Determine model and temperature
             selected_model = model or self.default_model
-            selected_temperature = resolve_temperature_input(
-                temperature,
-                default_temperature=self.default_temperature,
-            )
+            selected_temperature = temperature
             
             _model_config, selected_temperature = await self._resolve_temperature_policy(
                 selected_model,
@@ -1092,20 +1452,30 @@ class LLMClient:
                 else:
                     content = getattr(message, "content", "")
                     reasoning_content = getattr(message, "reasoning", None) or getattr(message, "reasoning_content", None)
+                usage = response.get("usage")
+                response_id = response.get("id")
             else:
                 message = response.choices[0].message
                 content = getattr(message, "content", "")
                 reasoning_content = getattr(message, "reasoning", None) or getattr(message, "reasoning_content", None)
+                usage = getattr(response, "usage", None)
+                response_id = getattr(response, "id", None)
 
+            await self._record_run_spend(
+                response_id=response_id,
+                usage=usage,
+                requested_model=model_name,
+                served_model=served_model,
+            )
             parsed = parse_llm_json_object(content)
-            
+
             if return_reasoning:
                 return {"result": parsed, "reasoning": reasoning_content, "param_downgrade": param_downgrade}
             return parsed
             
         except Exception as e:
-            raise RuntimeError(f"LLM JSON call failed: {str(e)}")
-    
+            raise RuntimeError(f"LLM JSON call failed: {str(e)}") from e
+
     @route_each_model_call
     @_borrow_cached_clients
     async def stream_completion_with_callback(
@@ -1127,10 +1497,7 @@ class LLMClient:
         request_params: Dict[str, Any] = {}
         try:
             selected_model = model or self.default_model
-            selected_temperature = resolve_temperature_input(
-                temperature,
-                default_temperature=self.default_temperature,
-            )
+            selected_temperature = temperature
             
             model_cfg, selected_temperature = await self._resolve_temperature_policy(
                 selected_model,
@@ -1206,7 +1573,9 @@ class LLMClient:
             text_content = ""
             tool_calls_data = []
             usage_data = None
+            spend_recorded = False
             substitution_checked = False
+            served_model = None
             final_finish_reason = None
             response_id = None
             
@@ -1221,12 +1590,16 @@ class LLMClient:
 
                 # Capture usage from final chunk (OpenAI/OpenRouter include it there)
                 if hasattr(chunk, 'usage') and chunk.usage:
-                    usage_data = {
-                        "prompt_tokens": getattr(chunk.usage, 'prompt_tokens', 0),
-                        "completion_tokens": getattr(chunk.usage, 'completion_tokens', 0),
-                        "total_tokens": getattr(chunk.usage, 'total_tokens', 0),
-                    }
-                
+                    usage_data = _normalized_usage(chunk.usage)
+                    if not spend_recorded:
+                        await self._record_run_spend(
+                            response_id=response_id,
+                            usage=usage_data,
+                            requested_model=model_name,
+                            served_model=served_model,
+                        )
+                        spend_recorded = True
+
                 if not chunk.choices:
                     continue
                 
@@ -1338,6 +1711,10 @@ class LLMClient:
                     pass
 
             result = {"content": text_content}
+            result["requested_route"] = model_name
+            result["response_model"] = served_model
+            result["cost_usd"] = await self._confirmed_route_cost(usage_data)
+            result.update(self._confirmed_route_metadata())
             if final_finish_reason is not None:
                 result["finish_reason"] = final_finish_reason
             if thinking_content:
@@ -1350,6 +1727,13 @@ class LLMClient:
                 result["param_downgrade"] = param_downgrade
             if response_id:
                 result["response_id"] = response_id
+            if not spend_recorded:
+                await self._record_run_spend(
+                    response_id=response_id,
+                    usage=usage_data,
+                    requested_model=model_name,
+                    served_model=served_model,
+                )
             return result
             
         except AgentModelParamsValidationError:
@@ -1387,10 +1771,7 @@ class LLMClient:
         
         try:
             selected_model = model or self.default_model
-            selected_temperature = resolve_temperature_input(
-                temperature,
-                default_temperature=self.default_temperature,
-            )
+            selected_temperature = temperature
             
             _model_config, selected_temperature = await self._resolve_temperature_policy(
                 selected_model,
@@ -1454,7 +1835,10 @@ class LLMClient:
             thinking_content = ""
             text_content = ""
             usage_data = None
+            spend_recorded = False
+            response_id = None
             substitution_checked = False
+            served_model = None
 
             async for chunk in stream:
                 if not substitution_checked:
@@ -1462,14 +1846,20 @@ class LLMClient:
                     if served_model:
                         substitution_checked = True
                     self._warn_if_model_substituted(model_name, served_model)
+                if response_id is None and getattr(chunk, "id", None):
+                    response_id = chunk.id
                 # Capture usage from final chunk
                 if hasattr(chunk, 'usage') and chunk.usage:
-                    usage_data = {
-                        "prompt_tokens": getattr(chunk.usage, 'prompt_tokens', 0),
-                        "completion_tokens": getattr(chunk.usage, 'completion_tokens', 0),
-                        "total_tokens": getattr(chunk.usage, 'total_tokens', 0),
-                    }
-                
+                    usage_data = _normalized_usage(chunk.usage)
+                    if not spend_recorded:
+                        await self._record_run_spend(
+                            response_id=response_id,
+                            usage=usage_data,
+                            requested_model=model_name,
+                            served_model=served_model,
+                        )
+                        spend_recorded = True
+
                 if not chunk.choices:
                     continue
                 
@@ -1560,12 +1950,19 @@ class LLMClient:
                 except Exception:
                     pass
 
+            if not spend_recorded:
+                await self._record_run_spend(
+                    response_id=response_id,
+                    usage=usage_data,
+                    requested_model=model_name,
+                    served_model=served_model,
+                )
             # Parse JSON from accumulated text
             return parse_llm_json_object(text_content)
             
         except Exception as e:
-            raise RuntimeError(f"LLM streaming JSON call failed: {str(e)}")
-    
+            raise RuntimeError(f"LLM streaming JSON call failed: {str(e)}") from e
+
     @route_each_model_call
     @_borrow_cached_clients
     async def stream_completion(
@@ -1588,10 +1985,7 @@ class LLMClient:
         try:
             # Determine model and temperature
             selected_model = model or self.default_model
-            selected_temperature = resolve_temperature_input(
-                temperature,
-                default_temperature=self.default_temperature,
-            )
+            selected_temperature = temperature
             
             _model_config, selected_temperature = await self._resolve_temperature_policy(
                 selected_model,
@@ -1648,6 +2042,9 @@ class LLMClient:
 
             thinking_content = ""
             text_content = ""
+            usage_data = None
+            spend_recorded = False
+            response_id = None
             # Once thinking.done has been emitted for this stream, we must not
             # emit it again — even if the upstream sends another chunk that
             # carries finish_reason. Verified on project 21ee263f-...: two
@@ -1661,6 +2058,7 @@ class LLMClient:
             chunk_count = 0
             last_chunk_at = stream_started_at
             substitution_checked = False
+            served_model = None
 
             async for chunk in stream:
                 chunk_count += 1
@@ -1669,6 +2067,22 @@ class LLMClient:
                     if served_model:
                         substitution_checked = True
                     self._warn_if_model_substituted(model_name, served_model)
+                if response_id is None and getattr(chunk, "id", None):
+                    response_id = chunk.id
+                if hasattr(chunk, "usage") and chunk.usage:
+                    usage_data = {
+                        "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0),
+                        "completion_tokens": getattr(chunk.usage, "completion_tokens", 0),
+                        "total_tokens": getattr(chunk.usage, "total_tokens", 0),
+                    }
+                    if not spend_recorded:
+                        await self._record_run_spend(
+                            response_id=response_id,
+                            usage=usage_data,
+                            requested_model=model_name,
+                            served_model=served_model,
+                        )
+                        spend_recorded = True
                 # ----- D: per-chunk diagnostic logging -----
                 # Off by default. Enable with LOG_LLM_CHUNKS=true to capture the
                 # upstream chunk timing — proves whether a "47s of silence"
@@ -1751,9 +2165,17 @@ class LLMClient:
                         thinking_start = None
                     yield {"type": "text.done", "content": text_content, "finish_reason": finish_reason}
 
+            if not spend_recorded:
+                await self._record_run_spend(
+                    response_id=response_id,
+                    usage=usage_data,
+                    requested_model=model_name,
+                    served_model=served_model,
+                )
+
         except Exception as e:
-            raise RuntimeError(f"LLM streaming failed: {str(e)}")
-    
+            raise RuntimeError(f"LLM streaming failed: {str(e)}") from e
+
     # ------------------------------------------------------------------
     # Chat Completions helpers (used for multi-turn tool call rounds)
     # ------------------------------------------------------------------
@@ -1768,7 +2190,7 @@ class LLMClient:
 
     def _warn_if_model_substituted(
         self, requested_model: str, served_model: Optional[str]
-    ) -> None:
+    ) -> bool:
         """Bifrost can silently serve a different model than the one
         requested (its own fallback chain kicking in on an error) — the
         response/chunk always says which model actually answered. Without
@@ -1777,29 +2199,25 @@ class LLMClient:
         and the Chat Completions path (round 2+, tool-result rounds) so a
         fallback landing on either round is equally visible.
         """
-        if not served_model:
-            return
-        requested_bare = requested_model
-        bifrost_prefix = f"{self.bifrost_provider}/"
-        if requested_bare.startswith(bifrost_prefix):
-            requested_bare = requested_bare[len(bifrost_prefix):]
-        if served_model == requested_bare:
-            return
-        # A bare model id ("gpt-5-pro") and its provider-qualified form
-        # ("openai/gpt-5-pro") are the same model, just missing the provider
-        # prefix on the requested side (a normal, supported input shape —
-        # /api/settings/test-model accepts bare ids) — compare the trailing
-        # segment too before calling it a substitution, or every bare-id
-        # call falsely warns.
-        if requested_bare.rsplit("/", 1)[-1] == served_model.rsplit("/", 1)[-1]:
-            return
+        actual_route = self._confirmed_route_metadata().get("actual_route")
+        if actual_route and actual_route != requested_model:
+            logger.warning(
+                "[MODEL_SUBSTITUTION] requested=%s actual=%s — Bifrost reported a different route",
+                requested_model, actual_route,
+            )
+            return True
+        if not is_model_substituted(
+            requested_model, served_model, bifrost_provider=self.bifrost_provider
+        ):
+            return False
         logger.warning(
             "[MODEL_SUBSTITUTION] requested=%s served=%s "
             "— provider served a different model than "
             "requested (likely a Bifrost fallback)",
-            requested_bare,
+            requested_model,
             served_model,
         )
+        return True
 
     @staticmethod
     def _convert_input_to_chat_messages(
@@ -2013,6 +2431,7 @@ class LLMClient:
         emitted_start: set = set()
         usage_data: Optional[Dict[str, Any]] = None
         cache: Optional[Dict[str, Any]] = None
+        spend_recorded = False
         reasoning = ReasoningTally()
         final_finish_reason: Optional[str] = None
         work_flushed = False
@@ -2054,6 +2473,7 @@ class LLMClient:
         # text are the payload. Pre-finish failures propagate as before.
         chunk_iter = stream.__aiter__()
         substitution_checked = False
+        served_model = None
         while True:
             try:
                 chunk = await chunk_iter.__anext__()
@@ -2087,12 +2507,16 @@ class LLMClient:
             if chunk_cache is not None:
                 cache = chunk_cache
             if getattr(chunk, "usage", None):
-                usage_data = {
-                    "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0),
-                    "completion_tokens": getattr(chunk.usage, "completion_tokens", 0),
-                    "total_tokens": getattr(chunk.usage, "total_tokens", 0),
-                }
+                usage_data = _normalized_usage(chunk.usage)
                 reasoning.add_usage(chunk.usage)
+                if not spend_recorded:
+                    await self._record_run_spend(
+                        response_id=response_id,
+                        usage=usage_data,
+                        requested_model=model_name,
+                        served_model=served_model,
+                    )
+                    spend_recorded = True
             if not chunk.choices:
                 continue
 
@@ -2152,6 +2576,13 @@ class LLMClient:
         # response.done is the accounting envelope — emitted last so it can
         # carry the trailing usage chunk (include_usage) when it arrives.
         _log_cache_outcome(model_name, cache)
+        if not spend_recorded:
+            await self._record_run_spend(
+                response_id=response_id,
+                usage=usage_data,
+                requested_model=model_name,
+                served_model=served_model,
+            )
         yield {
             "type": "response.done",
             "response": None,
@@ -2160,6 +2591,10 @@ class LLMClient:
             "cache": cache,
             "stop_reason": final_finish_reason,
             "reasoning_signals": reasoning.as_dict(),
+            "requested_route": model_name,
+            "response_model": served_model,
+            "cost_usd": await self._confirmed_route_cost(usage_data),
+            **self._confirmed_route_metadata(),
         }
 
     # ------------------------------------------------------------------
@@ -2187,7 +2622,7 @@ class LLMClient:
         # Round 2+ detection: input contains tool results → use Chat Completions API.
         # Responses API stateless multi-turn (especially with parallel tool calls) is
         # not reliably supported by OpenRouter.  Chat Completions API is universal.
-        temperature: Optional[float] = kwargs.pop("temperature", None)
+        temperature: TemperatureInput = kwargs.pop("temperature", None)
 
         has_tool_results = any(
             isinstance(item, dict) and item.get("type") == "function_call_output"
@@ -2199,8 +2634,9 @@ class LLMClient:
                 model_name = self._format_model_name(selected_model)
                 cc_tools = self._normalize_tools_for_chat(tools)
                 from llm.model_config import ModelCapability
-                model_cfg = await self._resolve_model_config(selected_model)
-                effective_temperature = model_cfg.resolve_temperature(temperature)
+                model_cfg, effective_temperature = await self._resolve_temperature_policy(
+                    selected_model, temperature
+                )
                 effective_reasoning_effort = self._validate_runtime_reasoning_effort(
                     model=selected_model,
                     model_config=model_cfg,
@@ -2282,9 +2718,10 @@ class LLMClient:
                         normalized_tools.append(t)
             
             from llm.model_config import ModelCapability
-            model_cfg = await self._resolve_model_config(selected_model)
+            model_cfg, effective_temperature = await self._resolve_temperature_policy(
+                selected_model, temperature
+            )
             supports_reasoning = model_cfg.supports(ModelCapability.REASONING)
-            effective_temperature = model_cfg.resolve_temperature(temperature)
             effective_reasoning_effort = self._validate_runtime_reasoning_effort(
                 model=selected_model,
                 model_config=model_cfg,
@@ -2479,12 +2916,28 @@ class LLMClient:
                         if usage is None and isinstance(response, dict):
                             usage = response.get('usage')
                         if usage:
-                            usage_data = {
-                                "prompt_tokens": getattr(usage, 'input_tokens', 0) or (usage.get('input_tokens', 0) if isinstance(usage, dict) else 0),
-                                "completion_tokens": getattr(usage, 'output_tokens', 0) or (usage.get('output_tokens', 0) if isinstance(usage, dict) else 0),
-                                "total_tokens": (getattr(usage, 'input_tokens', 0) or 0) + (getattr(usage, 'output_tokens', 0) or 0) if hasattr(usage, 'input_tokens') else (usage.get('input_tokens', 0) + usage.get('output_tokens', 0) if isinstance(usage, dict) else 0),
-                            }
-                    
+                            usage_data = _normalized_usage(usage, responses_api=True)
+
+                    rid = getattr(response, 'id', None)
+                    if rid is None and isinstance(response, dict):
+                        rid = response.get('id')
+                    if rid and isinstance(rid, str):
+                        current_response_id = rid
+
+                    served_model = getattr(response, 'model', None)
+                    if served_model is None and isinstance(response, dict):
+                        served_model = response.get('model')
+                    self._warn_if_model_substituted(model_name, served_model)
+
+                    # Record before any terminal yield: a consumer may close on
+                    # thinking.done and never reach response.done.
+                    await self._record_run_spend(
+                        response_id=current_response_id,
+                        usage=usage_data,
+                        requested_model=model_name,
+                        served_model=served_model,
+                    )
+
                     # Emit thinking.done for any pending thinking content not yet emitted
                     # (some API providers don't send reasoning_summary_text.done explicitly)
                     if thinking_content:
@@ -2497,17 +2950,6 @@ class LLMClient:
                         yield {"type": "thinking.done", "content": thinking_content, "thinking_time": thinking_time, "usage": usage_data}
                         thinking_content = ""
                         thinking_start = None
-                    
-                    rid = getattr(response, 'id', None)
-                    if rid is None and isinstance(response, dict):
-                        rid = response.get('id')
-                    if rid and isinstance(rid, str):
-                        current_response_id = rid
-
-                    served_model = getattr(response, 'model', None)
-                    if served_model is None and isinstance(response, dict):
-                        served_model = response.get('model')
-                    self._warn_if_model_substituted(model_name, served_model)
 
                     # Mirror the Chat Completions path's finish_reason. The three
                     # terminal Responses events are DISTINCT: response.completed,
@@ -2538,7 +2980,15 @@ class LLMClient:
                         stop_reason = 'stop'
                     cache = cache_outcome(event)
                     _log_cache_outcome(model_name, cache)
-                    yield {"type": "response.done", "response": response, "response_id": current_response_id, "usage": usage_data, "stop_reason": stop_reason, "cache": cache}
+                    yield {
+                        "type": "response.done", "response": response,
+                        "response_id": current_response_id, "usage": usage_data,
+                        "stop_reason": stop_reason, "cache": cache,
+                        "requested_route": model_name,
+                        "response_model": served_model,
+                        "cost_usd": await self._confirmed_route_cost(usage_data),
+                        **self._confirmed_route_metadata(),
+                    }
                 
                 elif event_type == 'error':
                     error = getattr(event, 'error', {})

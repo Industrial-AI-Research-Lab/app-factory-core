@@ -117,6 +117,7 @@ class WebSearchService:
                         "web_search",
                         spend_units(searches_ok=len(ok), credits=charge.credits),
                         charge,
+                        charge_op_id=request_id,
                         cancelled=True,
                     )
                 except ProviderOutcomeUnknown:
@@ -230,6 +231,7 @@ class WebSearchService:
                 "web_search",
                 spend_units(searches_ok=1, credits=charge.credits),
                 charge,
+                charge_op_id=request_id,
             )
         except ProviderOutcomeUnknown:
             spend_recording = {

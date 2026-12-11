@@ -22,8 +22,14 @@ logger = logging.getLogger(__name__)
 CATALOG_READER_GRACE = timedelta(minutes=5)
 
 
+class FetchedModels(list):
+    def __init__(self, models=(), *, failed_providers=()):
+        super().__init__(models)
+        self.failed_providers = frozenset(failed_providers)
+
+
 async def _fetch_models(
-    profile: ConnectionProfile, *, http_client_factory=None
+    profile: ConnectionProfile, *, http_client_factory=None, provider_filter: str | None = None
 ) -> list:
     adapter = get_provider_adapter(profile.provider_type)
     headers = adapter.request_headers(profile)
@@ -70,14 +76,24 @@ async def _fetch_models(
                     "[LLM_CATALOG] provider=litellm status=%d — model info unavailable; using models endpoint",
                     exc.response.status_code,
                 )
-        page = await client.models.list()
+        extra_query = {"provider": provider_filter} if provider_filter else {}
+        page = await client.models.list(extra_query=extra_query or None)
         models = []
+        failed_providers = set()
         seen_cursors = set()
         while True:
             models.extend(adapter.parse_catalog(page.data))
             page_metadata = page.model_dump(mode="python")
+            if profile.provider_type == "bifrost" and profile.slug == "system":
+                for item in page_metadata.get("key_statuses") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    provider = item.get("provider")
+                    status = item.get("status")
+                    if isinstance(provider, str) and provider and status and status != "success":
+                        failed_providers.add(provider)
             if not page_metadata.get("has_more"):
-                return models
+                return FetchedModels(models, failed_providers=failed_providers)
             cursor = page_metadata.get("last_id")
             if not cursor and page.data:
                 cursor = getattr(page.data[-1], "id", None)
@@ -86,7 +102,7 @@ async def _fetch_models(
                     "provider catalog pagination returned an invalid cursor"
                 )
             seen_cursors.add(cursor)
-            page = await client.models.list(extra_query={"after": cursor})
+            page = await client.models.list(extra_query={**extra_query, "after": cursor})
     finally:
         await client.close()
 
@@ -146,6 +162,7 @@ def _capabilities(value: Any) -> dict[str, bool | None]:
             "tool_calling": "tools" in parameters or "tool_choice" in parameters,
             "vision": "image" in parameters or "vision" in parameters,
             "json_mode": "response_format" in parameters,
+            "temperature": "temperature" in parameters,
         }
     return {}
 
@@ -192,8 +209,10 @@ def _ensure_unique_canonical_models(rows: list[dict]) -> None:
             )
 
 
-async def _build_rows(storage, connection: dict, fetched: list[dict]) -> list[dict]:
-    references = await _reference_models(storage)
+async def _build_rows(
+    storage, connection: dict, fetched: list[dict], *, system_bifrost: bool = False
+) -> list[dict]:
+    references = {} if system_bifrost else await _reference_models(storage)
     aliases = connection.get("model_aliases") or {}
     options = connection.get("provider_options") or {}
     reference_ids = list(references) if openrouter_catalog_enabled() else []
@@ -208,10 +227,13 @@ async def _build_rows(storage, connection: dict, fetched: list[dict]) -> list[di
             else None,
             provider_namespace="openai" if connection["type"] == "openai" else None,
             openrouter_reference_enabled=openrouter_catalog_enabled(),
+        ) if not system_bifrost else None
+        canonical_model_id = (
+            model.native_model_id if system_bifrost else identity.canonical_model_id
         )
         reference = (
-            references.get(identity.canonical_model_id)
-            if identity.canonical_model_id
+            references.get(canonical_model_id)
+            if canonical_model_id
             else None
         )
         ref_input = reference.get("input_price") if reference else None
@@ -232,8 +254,8 @@ async def _build_rows(storage, connection: dict, fetched: list[dict]) -> list[di
         rows.append(
             {
                 "native_model_id": model.native_model_id,
-                "canonical_model_id": identity.canonical_model_id,
-                "match_method": identity.match_method,
+                "canonical_model_id": canonical_model_id,
+                "match_method": "auto" if system_bifrost else identity.match_method,
                 "name": model.name,
                 "capabilities": _capabilities(model.capabilities),
                 "reasoning": _reasoning(model.reasoning),

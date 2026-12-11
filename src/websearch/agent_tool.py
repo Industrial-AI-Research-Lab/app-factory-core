@@ -29,10 +29,12 @@ async def tavily_search(
         first = error.errors(include_url=False)[0]
         location = ".".join(str(part) for part in first["loc"]) or "arguments"
         return _tool_error("INPUT_INVALID", f"{location}: {first['msg']}")
+    from tools.call_scope import scoped_run_id
+
     scope = SpendScope(
         tenant_id=tenant_id,
         project_id=project_id,
-        run_id=params.get("_run_id"),
+        run_id=scoped_run_id() or params.get("_run_id"),
         task_id=params.get("_task_id"),
         tool_call_id=params.get("_tool_call_id"),
     )

@@ -246,6 +246,11 @@ class AgentLLMCallsStore:
             "started_at": 1,
             "completed_at": 1,
             "model": 1,
+            "requested_route": 1,
+            "actual_route": 1,
+            "response_model": 1,
+            "fallback_used": 1,
+            "cost_usd": 1,
             "response.usage": 1,
             "response.stop_reason": 1,
             "response.error": 1,
@@ -278,6 +283,9 @@ class AgentLLMCallsStore:
             query["run_id"] = run_id
         projection = {"_id": 1, "project_id": 1, "run_id": 1, "task_id": 1, "agent_id": 1,
                       "turn_index": 1, "started_at": 1, "completed_at": 1, "model": 1,
+                      "requested_route": 1, "actual_route": 1,
+                      "response_model": 1, "fallback_used": 1,
+                      "cost_usd": 1,
                       "status": 1, "truncated": 1, "response.usage": 1,
                       "response.stop_reason": 1, "response.error": 1, "response.cache": 1,
                       "response.tool_uses.id": 1, "response.tool_uses.name": 1}

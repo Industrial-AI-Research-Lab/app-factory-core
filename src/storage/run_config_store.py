@@ -1,3 +1,4 @@
+from llm.selected_model_routes import bind_selected_model_routes, read_system_model_routes
 from datetime import datetime
 from typing import Any, Optional
 import logging
@@ -427,6 +428,7 @@ class RunConfigStore:
             "plugins": doc.get("plugins") or None,
             "is_default": False if doc.get("is_default") is None else bool(doc.get("is_default")),
             "approval_mode": doc.get("approval_mode"),
+            "spend_limit_usd": doc.get("spend_limit_usd"),
             "metadata": doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {},
             "identity_locked": locked,
             "created_at": doc.get("created_at"),
@@ -444,6 +446,7 @@ class RunConfigStore:
         locked = tid == SYSTEM_TENANT_ID
         if not locked and name:
             locked = await self.find_config_by_name(SYSTEM_TENANT_ID, name) is not None
+        doc = await read_system_model_routes(self.storage, doc, tid)
         return self._doc_to_response(doc, identity_locked=locked)
 
     async def _get_doc(self, config_id: str) -> Optional[dict[str, Any]]:
@@ -474,7 +477,10 @@ class RunConfigStore:
         name: str,
     ) -> Optional[ResolvedConfiguration]:
         self._ensure_collection()
-        return await resolve_by_tenant_and_name(self.collection, tenant_id, name)
+        from config.bifrost_route_backfill import inherited_configuration
+
+        resolved = await resolve_by_tenant_and_name(self.collection, tenant_id, name)
+        return await inherited_configuration(self.storage, resolved, tenant_id)
 
     async def get_effective_config_dict(
         self,
@@ -500,6 +506,9 @@ class RunConfigStore:
             )
             return None
         if owner == SYSTEM_TENANT_ID:
+            from config.bifrost_route_backfill import inherited_document
+
+            doc = await inherited_document(self.storage, doc, requester)
             if not identity:
                 return doc
             resolved = await self.resolve_configuration(requester, identity)
@@ -568,6 +577,11 @@ class RunConfigStore:
         )
 
         if request_updates is not None:
+            doc = await bind_selected_model_routes(
+                self.storage, doc, tid, selections=request_updates
+            )
+            if "metadata" in doc:
+                request_updates = {**request_updates, "metadata": doc["metadata"]}
             set_fields: dict[str, Any] = {
                 key: doc[key] for key in request_updates.keys() if key in doc
             }
@@ -865,6 +879,9 @@ class RunConfigStore:
             tid = str(doc.get("tenant_id") or "").strip()
             name = configuration_identity_name(doc) or ""
             locked = tid == SYSTEM_TENANT_ID or bool(name and name in system_names)
+            from config.bifrost_route_backfill import inherited_document
+
+            doc = await inherited_document(self.storage, doc, tenant_id)
             responses.append(self._doc_to_response(doc, identity_locked=locked))
         return responses
 
@@ -872,16 +889,19 @@ class RunConfigStore:
         return await self._response_for_doc(await self._get_doc(config_id))
 
     async def create_config(
-            self,
-            payload: RunConfigurationCreate,
-            tenant_id: str | None = None,
-            *,
-            prefer_client_id: bool = False,
+        self,
+        payload: RunConfigurationCreate,
+        tenant_id: str | None = None,
+        *,
+        prefer_client_id: bool = False,
     ) -> RunConfigurationResponse:
         self._ensure_collection()
 
         now = datetime.utcnow()
         data = payload.model_dump(by_alias=True, exclude_none=True)
+        # exclude_none drops omitted/null spend_limit; create contract is no limit,
+        # not inherit — re-stamp so a same-name twin fork does not keep the budget.
+        data["spend_limit_usd"] = payload.spend_limit_usd
         name = str(data.get("name") or "").strip()
         if not name:
             raise ValueError("run configuration name is required")
@@ -910,6 +930,9 @@ class RunConfigStore:
             system_twin = await self.find_config_by_name(SYSTEM_TENANT_ID, name)
 
         if system_twin is not None:
+            from config.bifrost_route_backfill import inherited_document
+
+            system_twin = await inherited_document(self.storage, system_twin, tid)
             base = {
                 key: value
                 for key, value in system_twin.items()
@@ -945,6 +968,7 @@ class RunConfigStore:
                 "plugins": data.get("plugins"),
                 "is_default": data.get("is_default", False),
                 "approval_mode": data.get("approval_mode"),
+                "spend_limit_usd": data.get("spend_limit_usd"),
                 "metadata": (
                     data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
                 ),
@@ -953,6 +977,7 @@ class RunConfigStore:
             }
         sync_entity_descriptions_for_save(doc)
 
+        doc = await bind_selected_model_routes(self.storage, doc, tid)
         await self.validate_config_document(doc, tenant_id=tid)
         if tid and name:
             # Identity upsert keyed on (tenant_id, name). Without unique, concurrent
@@ -994,9 +1019,9 @@ class RunConfigStore:
         return await self._response_for_doc(doc)
 
     async def update_config(
-            self,
-            config_id: str,
-            payload: RunConfigurationUpdate,
+        self,
+        config_id: str,
+        payload: RunConfigurationUpdate,
     ) -> Optional[RunConfigurationResponse]:
         doc = await self._get_doc(config_id)
         if not doc:
@@ -1006,7 +1031,14 @@ class RunConfigStore:
         if not update_data:
             return await self._response_for_doc(doc)
 
-        merged = {**doc, **update_data}
+        merged = await bind_selected_model_routes(
+            self.storage,
+            {**doc, **update_data},
+            doc.get("tenant_id"),
+            selections=update_data,
+        )
+        if "metadata" in merged:
+            update_data["metadata"] = merged["metadata"]
         if ENTITY_DESCRIPTION_FIELDS & update_data.keys():
             sync_entity_descriptions_for_save(
                 merged,

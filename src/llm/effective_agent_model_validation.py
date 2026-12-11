@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from llm.selected_model_routes import SelectedModelRoute
+
 from collections.abc import Collection
 from dataclasses import dataclass, replace
 import logging
@@ -49,7 +51,7 @@ class AgentModelParamsTarget:
 
 async def _routed_catalog_for_model(
     model: str, storage
-) -> tuple[str, Optional[list[dict[str, Any]]]]:
+) -> tuple[str, Optional[list[dict[str, Any]]], bool]:
     routing = current_connection_routing_context()
     profile = current_connection_profile()
     catalog_storage = storage
@@ -58,7 +60,14 @@ async def _routed_catalog_for_model(
         profile, native_model, _ = await resolve_connection_profile(
             routing.storage,
             routing.tenant_id,
-            model_id=model,
+            model_id=(
+                SelectedModelRoute(routing.pinned_native_model_id)
+                if routing.pinned_connection_slug == "system"
+                and routing.pinned_native_model_id
+                and not isinstance(model, SelectedModelRoute)
+                and model in {routing.pinned_model_id, routing.pinned_native_model_id}
+                else model
+            ),
             explicit_bifrost_key=routing.explicit_bifrost_key,
             pinned_connection_slug=(
                 routing.pinned_connection_slug
@@ -69,12 +78,13 @@ async def _routed_catalog_for_model(
         catalog_storage = routing.storage
         routed_model = native_model or model
     if profile is None:
-        return routed_model, None
+        return routed_model, None, False
+    system_bifrost = profile.slug == "system" and profile.provider_type == "bifrost"
     if profile.catalog_row is not None:
-        return routed_model, [dict(profile.catalog_row)]
+        return routed_model, [dict(profile.catalog_row)], system_bifrost
     store = getattr(catalog_storage, "tenant_llm_connection_store", None)
     if store is None:
-        return routed_model, None
+        return routed_model, None, system_bifrost
     if profile.slug == "system":
         status = await catalog_storage.db.system_info.find_one(
             {"_id": "llm_system_catalog"}
@@ -96,17 +106,17 @@ async def _routed_catalog_for_model(
             )
             else []
         )
-    return routed_model, rows
+    return routed_model, rows, system_bifrost
 
 
 async def _catalog_for_tenant(
     tenant_id: Optional[str], model: str, storage
-) -> tuple[str, Optional[list[dict[str, Any]]]]:
+) -> tuple[str, Optional[list[dict[str, Any]]], bool]:
     if not (model and tenant_id):
-        return model, None
+        return model, None, False
     token = set_connection_routing_context(storage, tenant_id)
     try:
-        routed_model, rows = await _routed_catalog_for_model(model, storage)
+        routed_model, rows, system_bifrost = await _routed_catalog_for_model(model, storage)
     except ConnectionResolutionError as exc:
         logger.warning(
             "[MODEL_PARAMS] tenant_id=%s model=%s code=%s — connection catalog "
@@ -115,7 +125,7 @@ async def _catalog_for_tenant(
             model,
             exc.code,
         )
-        return model, None
+        return model, None, False
     except Exception as exc:
         logger.warning(
             "[MODEL_PARAMS] tenant_id=%s model=%s — failed to read the connection "
@@ -129,7 +139,7 @@ async def _catalog_for_tenant(
         ) from exc
     finally:
         reset_connection_routing_context(token)
-    return (routed_model, rows) if rows else (model, None)
+    return (routed_model, rows, system_bifrost) if rows else (model, None, False)
 
 
 async def validate_agent_model_params_for_tenant(
@@ -147,7 +157,7 @@ async def validate_agent_model_params_for_tenant(
     ``ConnectionResolutionError``. Any other lookup failure raises
     ``ModelConfigResolutionError``.
     """
-    validation_model, connection_catalog = await _catalog_for_tenant(
+    validation_model, connection_catalog, system_bifrost = await _catalog_for_tenant(
         tenant_id, model.strip() if isinstance(model, str) else "", storage
     )
     return await validate_agent_model_params(
@@ -157,6 +167,7 @@ async def validate_agent_model_params_for_tenant(
         storage=storage,
         fields_to_validate=fields_to_validate,
         connection_catalog=connection_catalog,
+        system_bifrost=system_bifrost,
     )
 
 
@@ -234,11 +245,11 @@ async def validate_effective_agent_model_params(
         )
         try:
             if catalog_tenant_id:
-                validation_model, connection_catalog = await _catalog_for_tenant(
+                validation_model, connection_catalog, system_bifrost = await _catalog_for_tenant(
                     catalog_tenant_id, effective.model, storage
                 )
             else:
-                validation_model, connection_catalog = await _routed_catalog_for_model(
+                validation_model, connection_catalog, system_bifrost = await _routed_catalog_for_model(
                     effective.model, storage
                 )
         except ConnectionResolutionError as exc:
@@ -266,6 +277,7 @@ async def validate_effective_agent_model_params(
                     storage=storage,
                     strict=True,
                     connection_catalog=connection_catalog,
+                    system_bifrost=system_bifrost,
                 )
             except ModelConfigResolutionError:
                 probe_config = None
@@ -287,6 +299,7 @@ async def validate_effective_agent_model_params(
                 reasoning_effort=effective.reasoning_effort,
                 storage=storage,
                 connection_catalog=connection_catalog,
+                system_bifrost=system_bifrost,
             )
         except AgentModelParamsValidationError as exc:
             source = effective.sources.get(exc.field)

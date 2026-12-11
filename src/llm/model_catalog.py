@@ -199,7 +199,7 @@ def normalize_openrouter_model(model: dict[str, Any]) -> dict[str, Any]:
 
 
 def apply_system_price_limit(
-    models: Iterable[dict[str, Any]], max_price_per_million: float
+    models: Iterable[dict[str, Any]], max_price_per_million: float, *, allow_unknown: bool = False
 ) -> list[dict[str, Any]]:
     normalized = normalize_models(models)
     if max_price_per_million <= 0 or max_price_per_million >= 100:
@@ -210,6 +210,8 @@ def apply_system_price_limit(
         input_price = model["input_price"]
         output_price = model["output_price"]
         if input_price is None or output_price is None:
+            if allow_unknown:
+                visible.append(model)
             continue
         if (input_price + output_price) / 2 <= max_price_per_million:
             visible.append(model)
@@ -220,6 +222,7 @@ def build_catalog_page(
     models: Iterable[dict[str, Any]],
     *,
     max_price_per_million: float,
+    allow_unknown_price: bool = False,
     q: Optional[str] = None,
     provider: Optional[list[str]] = None,
     reasoning: Optional[bool] = None,
@@ -235,7 +238,9 @@ def build_catalog_page(
     limit: Optional[int] = None,
 ) -> dict[str, Any]:
     """Build the public page contract from cached or freshly fetched models."""
-    visible = apply_system_price_limit(models, max_price_per_million)
+    visible = apply_system_price_limit(
+        models, max_price_per_million, allow_unknown=allow_unknown_price
+    )
     result = visible
 
     if q:

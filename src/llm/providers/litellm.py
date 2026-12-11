@@ -55,10 +55,12 @@ class LiteLLMAdapter(ProviderAdapter):
 
     @classmethod
     def _per_million(cls, value):
+        from decimal import Decimal
+
         price = cls._price(value)
         if price is None:
             return None
-        scaled = price * 1_000_000
+        scaled = float(Decimal(str(price)) * Decimal("1000000"))
         return scaled if scaled < float("inf") else None
 
     @staticmethod

@@ -50,6 +50,7 @@ The template groups its keys by responsibility:
 | MongoDB and migrations | `MONGODB_URI`, `MONGODB_DATABASE`, `MONGODB_ENABLE_TRANSACTIONS`, `RUN_MIGRATIONS_ON_START`, `MIGRATIONS_LOCK_WAIT_SECONDS` |
 | LLM gateway | `USE_BIFROST`, `BIFROST_URL`, `BIFROST_VK`, `BIFROST_FALLBACK_MODELS`, `TENANT_LLM_ALLOWED_PRIVATE_NETWORKS`, `OPENAI_API_KEY`, `MAX_PRICE_PER_MILLION` |
 | Web search | `WEB_SEARCH_PROVIDER`, `TAVILY_API_KEY`, `TAVILY_BASE_URL`, `TAVILY_USD_PER_CREDIT`, `WEB_SEARCH_QUERY_TIMEOUT_SECONDS`, `WEB_SEARCH_BATCH_BUDGET_SECONDS`, `WEB_EXTRACT_BATCH_BUDGET_SECONDS`, `WEB_SEARCH_REQUEST_TIMEOUT_SECONDS` |
+| Agent image generation | `IMAGE_GEN_MODEL`, `IMAGE_GEN_PROVIDER`, `IMAGE_GEN_PRICE_USD` |
 | Authentication | `JWT_SECRET_KEY`, `AppFactory_ROOT_EMAIL`, `AppFactory_ROOT_PASSWORD`, `DEPLOY_ADMIN_KEY`, `ACCOUNT_PREFERENCES_WRITE_ENABLED` |
 | Email | `AppFactory_SMTP_HOST`, `AppFactory_SMTP_PORT`, `AppFactory_SMTP_TLS`, `AppFactory_SMTP_USER`, `AppFactory_SMTP_PASS` |
 | Deployment agent | `DEPLOY_AGENT_LOCAL_ENABLED`, `DEPLOY_AGENT_PROD_ENABLED`, `DEPLOY_AGENT_APPS_DOMAIN`, `DEPLOY_AGENT_REGISTRY_HOST`, `DEPLOY_AGENT_REGISTRY_USERNAME`, `DEPLOY_AGENT_REGISTRY_PASSWORD` |
@@ -65,6 +66,12 @@ The template groups its keys by responsibility:
 | General | `DEBUG`, `SEED_ENABLED`, `WEB_HOST` |
 
 `[S]` in the template marks secrets. `[V]` marks non-secret configuration.
+
+The builtin `generate_image` tool document comes from seeding (`SEED_ENABLED=true`)
+or from migration 10 at backend startup (`RUN_MIGRATIONS_ON_START=true`). Where both
+are off, as on the Lab stands, run `python -m config.migrate upgrade` once in a
+backend that uses the stand's database before granting the tool. Adding its name to
+an agent's `allowed_tools` alone does not create the schema.
 
 Set `WEB_HOST` to the full public frontend URL for password-reset mail. Set `CORS_ALLOW_ORIGINS`
 or `WEB_URL` explicitly so CORS uses a complete origin. See [password reset](../../handbook/concepts/password-reset.md#база-ссылки-в-письме).

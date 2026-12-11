@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from llm.selected_model_routes import SelectedModelRoute
+
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from functools import wraps
 import inspect
+import os
 from typing import Any, Mapping
 
 from llm.response_cache import response_cache_policy
@@ -105,9 +108,28 @@ def route_each_model_call(method):
     async def resolve(self, args, kwargs):
         routing = _routing_context.get()
         if routing is None:
-            return None, args, kwargs
+            storage = getattr(self, "model_config_storage", None)
+            if (
+                current_connection_profile() is not None
+                or os.getenv("USE_BIFROST", "false").lower() != "true"
+                or storage is None
+                or getattr(storage, "tenant_llm_connection_store", None) is None
+            ):
+                return None, args, kwargs
+            bound = signature.bind_partial(self, *args, **kwargs)
+            model = bound.arguments.get("model") or getattr(self, "default_model", None)
+            if not isinstance(model, str) or not model:
+                return None, args, kwargs
+            from llm.connection_resolver import _resolve_system_model, _system_profile
+
+            profile, native_model, _ = await _resolve_system_model(
+                storage, _system_profile("__system__"), model
+            )
+            bound.arguments["model"] = native_model or model
+            token = set_connection_profile(profile)
+            return token, bound.args[1:], bound.kwargs
         bound = signature.bind_partial(self, *args, **kwargs)
-        model = bound.arguments.get("model")
+        model = bound.arguments.get("model") or getattr(self, "default_model", None)
         if not isinstance(model, str) or not model:
             return None, args, kwargs
         from llm.connection_resolver import resolve_connection_profile
@@ -116,7 +138,14 @@ def route_each_model_call(method):
         profile, native_model, _ = await resolve_connection_profile(
             storage,
             tenant_id,
-            model_id=model,
+            model_id=(
+                SelectedModelRoute(routing.pinned_native_model_id)
+                if routing.pinned_connection_slug == "system"
+                and routing.pinned_native_model_id
+                and not isinstance(model, SelectedModelRoute)
+                and model in {routing.pinned_model_id, routing.pinned_native_model_id}
+                else model
+            ),
             explicit_bifrost_key=explicit_key,
             pinned_connection_slug=(
                 routing.pinned_connection_slug
@@ -148,6 +177,7 @@ def route_each_model_call(method):
         finally:
             if token is not None:
                 reset_connection_profile(token)
+
     return wrapper
 
 

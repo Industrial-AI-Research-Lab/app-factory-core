@@ -33,6 +33,7 @@ class TerminalTransitions(TerminalAttempts):
         event_payload=None,
         clear_resume_blocked=False,
         resume_blocked_reason=None,
+        abort_before_reserve=None,
     ):
         identifier(project_id, "project_id")
         identifier(run_id, "run_id")
@@ -103,6 +104,14 @@ class TerminalTransitions(TerminalAttempts):
         if len(BSON.encode(intent)) > 1024 * 1024:
             raise ValueError("terminal event intent exceeds one MiB")
         if run.get("terminal_intent") is None:
+            if (
+                status == "completed"
+                and abort_before_reserve is not None
+                and abort_before_reserve()
+            ):
+                raise TerminalTransitionConflict(
+                    "completed aborted before terminal reservation"
+                )
             await self.runs.update_one(
                 {
                     "_id": run["_id"],

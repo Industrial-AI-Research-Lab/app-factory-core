@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Optional
+from llm.request_policy import TEMPERATURE_DEFAULTED
 
 from llm.model_config import (
     ALL_REASONING_EFFORTS,
@@ -82,11 +84,24 @@ class AgentModelParamsValidationError(ValueError):
         return detail
 
 
-def materialize_agent_model_params(doc: dict[str, Any]) -> dict[str, Any]:
+def materialize_agent_model_params(
+    doc: dict[str, Any],
+    *,
+    temperature_explicit: bool = False,
+) -> dict[str, Any]:
     """Return an agent document with the complete flat model contract."""
-    normalized = dict(doc)
+    from llm.selected_model_routes import selected_route_document
+
+    normalized = dict(selected_route_document(doc))
     model = normalized.get("model", DEFAULT_AGENT_MODEL)
     normalized["model"] = model.strip() if isinstance(model, str) else model
+    metadata = dict(normalized.get("metadata") or {})
+    if temperature_explicit:
+        metadata.pop(TEMPERATURE_DEFAULTED, None)
+    elif "temperature" not in normalized:
+        metadata[TEMPERATURE_DEFAULTED] = True
+    if metadata or isinstance(normalized.get("metadata"), dict):
+        normalized["metadata"] = metadata
     normalized.setdefault("temperature", DEFAULT_AGENT_TEMPERATURE)
     effort = normalized.get("reasoning_effort")
     if isinstance(effort, str):
@@ -171,7 +186,7 @@ def resolve_effective_agent_model_params(
         reasoning_source = "agent.reasoning_effort"
 
     return EffectiveAgentModelParams(
-        model=str(model).strip(),
+        model=model.strip() if isinstance(model, str) else str(model).strip(),
         temperature=temperature,
         reasoning_effort=reasoning_effort,
         sources={
@@ -182,30 +197,45 @@ def resolve_effective_agent_model_params(
     )
 
 
-async def resolve_tenant_default_model(storage, tenant_id: Optional[str]) -> tuple[str, str]:
-    """Admin-configured default model for a tenant, with its winning source.
+async def resolve_tenant_default_model(
+    storage, tenant_id: Optional[str]
+) -> tuple[str, str]:
+    """Tenant default, then the global default, then DEFAULT_AGENT_MODEL.
 
-    Chain: tenant_settings.default_model -> system_info.default_model ->
-    DEFAULT_AGENT_MODEL. A value without a '/' is skipped as not gateway-routable
-    (the gateway needs 'provider/model'), so a bare name never masks the real
-    default. Any storage error degrades to the hardcoded default rather than
-    raising — callers use this on hot paths (intent classification) where a DB
-    hiccup must not break the request.
-
-    Unlike ``resolve_effective_agent_model_params`` (which reads only a
-    run_config), this reads the persisted tenant/global admin defaults, so it is
-    the right fallback when no SharedContext is loaded.
+    A bare name counts only on the system Bifrost connection, whose pinned
+    catalog resolves it. Storage errors return DEFAULT_AGENT_MODEL: intent
+    classification calls this and must not fail.
     """
+
+    async def can_resolve(value):
+        if not isinstance(value, str) or not value.strip():
+            return False
+        if "/" in value:
+            return True
+        if os.getenv("USE_BIFROST", "false").strip().lower() != "true":
+            return False
+        from config.bifrost_route_backfill import has_own_connection
+
+        return not await has_own_connection(storage.db, tenant_id)
+
     try:
         if storage is not None and tenant_id:
             settings = await storage.get_tenant_settings(tenant_id)
             raw = (settings or {}).get("default_model")
-            if isinstance(raw, str) and "/" in raw and raw.strip():
+            if await can_resolve(raw):
                 return raw.strip(), "tenant_settings"
         if storage is not None:
             doc = await storage.db.system_info.find_one({"_id": "default_model"})
+            if ((doc or {}).get("metadata") or {}).get("bifrost_legacy_model_values"):
+                from config.bifrost_route_backfill import has_own_connection, restore_inherited_models
+
+                if await has_own_connection(storage.db, tenant_id):
+                    doc = restore_inherited_models(doc)
+            from llm.selected_model_routes import read_system_model_routes
+
+            doc = await read_system_model_routes(storage, doc, tenant_id)
             global_id = (doc or {}).get("model_id")
-            if isinstance(global_id, str) and "/" in global_id and global_id.strip():
+            if await can_resolve(global_id):
                 return global_id.strip(), "system_info"
     except Exception as exc:
         logger.warning(
@@ -288,13 +318,14 @@ async def resolve_model_config(
     strict: bool = False,
     require_known: bool = False,
     connection_catalog: Optional[list[dict[str, Any]]] = None,
+    system_bifrost: bool = False,
 ) -> ModelConfig:
     """Resolve registry configuration enriched with catalog capabilities."""
-    if connection_catalog is None or not connection_catalog:
+    if (connection_catalog is None or not connection_catalog) and not system_bifrost:
         metadata = await get_model_metadata_from_cache(model_id, storage=storage, strict=strict)
     else:
         matches = [
-            row for row in connection_catalog
+            row for row in (connection_catalog or [])
             if row.get("native_model_id") == model_id or row.get("canonical_model_id") == model_id
         ]
         if len(matches) > 1:
@@ -318,7 +349,7 @@ async def resolve_model_config(
                 }
                 if has_reasoning:
                     metadata["reasoning"] = raw_reasoning
-                elif metadata["is_reasoning"]:
+                elif metadata["is_reasoning"] and not system_bifrost:
                     cached_metadata = await get_model_metadata_from_cache(
                         str(row.get("canonical_model_id") or model_id),
                         storage=storage,
@@ -329,28 +360,34 @@ async def resolve_model_config(
                     ):
                         metadata["reasoning"] = cached_metadata["reasoning"]
             else:
-                metadata = await get_model_metadata_from_cache(
-                    str(row.get("canonical_model_id") or model_id),
-                    storage=storage,
-                    strict=strict,
+                metadata = (
+                    None if system_bifrost else await get_model_metadata_from_cache(
+                        str(row.get("canonical_model_id") or model_id),
+                        storage=storage,
+                        strict=strict,
+                    )
                 )
         else:
             metadata = None
     supported_parameters = None
     catalog_reasoning = None
     if metadata is not None:
-        supported_parameters = list(metadata.get("supported_parameters") or [])
+        raw_parameters = metadata.get("supported_parameters")
+        supported_parameters = list(raw_parameters) if raw_parameters is not None else None
         if metadata.get("is_reasoning") and not {
             "reasoning",
             "reasoning_effort",
-        }.intersection(supported_parameters):
+        }.intersection(supported_parameters or []):
+            if supported_parameters is None:
+                supported_parameters = []
             supported_parameters.append("reasoning")
         if isinstance(metadata.get("reasoning"), dict):
             catalog_reasoning = metadata["reasoning"]
     canonical_model_id = (
+        str(metadata.get("id") or model_id) if metadata is not None else model_id
+    ) if system_bifrost else (
         normalize_model_id(str(metadata.get("id") or model_id))
-        if metadata is not None
-        else normalize_model_id(model_id)
+        if metadata is not None else normalize_model_id(model_id)
     )
     registry = get_model_registry()
     if require_known and metadata is None and not registry.has_config(model_id):
@@ -362,6 +399,7 @@ async def resolve_model_config(
         supported_parameters=supported_parameters,
         catalog_reasoning=catalog_reasoning,
         has_catalog_metadata=metadata is not None,
+        catalog_only=system_bifrost,
     )
 
 
@@ -497,6 +535,8 @@ async def validate_agent_model_params(
     storage=None,
     fields_to_validate: Optional[Collection[str]] = None,
     connection_catalog: Optional[list[dict[str, Any]]] = None,
+    system_bifrost: bool = False,
+    tenant_id: Optional[str] = None,
 ) -> ModelConfig:
     """Resolve and validate the flat agent model contract."""
     normalized_model = model.strip() if isinstance(model, str) else ""
@@ -504,14 +544,40 @@ async def validate_agent_model_params(
         raise _validation_error(
             "invalid_model", "Model must be a non-empty string", "model"
         )
+    validation_model = normalized_model
+    if (
+        tenant_id
+        and not system_bifrost
+        and connection_catalog is None
+        and storage is not None
+        and getattr(storage, "tenant_llm_connection_store", None) is not None
+        and os.getenv("USE_BIFROST", "false").lower() == "true"
+    ):
+        from llm.connection_resolver import ConnectionResolutionError, resolve_connection_profile
+
+        try:
+            profile, native_model, _ = await resolve_connection_profile(
+                storage, tenant_id, model_id=normalized_model
+            )
+        except ConnectionResolutionError as exc:
+            raise _validation_error(
+                exc.code, exc.message, "model", normalized_model
+            ) from exc
+        if profile.slug == "system" and profile.provider_type == "bifrost":
+            validation_model = native_model or normalized_model
+            connection_catalog = (
+                [dict(profile.catalog_row)] if profile.catalog_row is not None else []
+            )
+            system_bifrost = True
     config = await resolve_model_config(
-        normalized_model,
+        validation_model,
         storage=storage,
         strict=True,
         connection_catalog=connection_catalog,
+        system_bifrost=system_bifrost,
     )
     return validate_model_params_against_config(
-        model=normalized_model,
+        model=validation_model,
         temperature=temperature,
         reasoning_effort=reasoning_effort,
         config=config,

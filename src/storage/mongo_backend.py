@@ -19,6 +19,7 @@ from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 import logging
 import inspect
 from bson import ObjectId
+from bson.decimal128 import Decimal128
 from pymongo import ReturnDocument
 from pymongo.errors import (
     ConnectionFailure,
@@ -588,7 +589,9 @@ class MongoStorageBackend:
             query.update(self._tenant_inheritance_scope(tenant_id))
         cursor = self.agent_configurations.find(query)
         # ponytail: full fetch; push sort/skip/limit to Mongo when catalogs hurt
-        return await cursor.to_list(length=None)
+        from config.bifrost_route_backfill import inherited_document
+
+        return [await inherited_document(self, doc, tenant_id) for doc in await cursor.to_list(length=None)]
 
     async def get_agent_configuration(
         self,
@@ -604,7 +607,9 @@ class MongoStorageBackend:
 
         doc = await self.agent_configurations.find_one({"_id": agent_id})
         if doc:
-            return doc
+            from config.bifrost_route_backfill import inherited_document
+
+            return await inherited_document(self, doc, tenant_id)
         if not is_wire_configuration_name(agent_id):
             return None
         if tenant_id:
@@ -615,7 +620,9 @@ class MongoStorageBackend:
             {"tenant_id": SYSTEM_TENANT_ID, "name": agent_id},
         )
         if system:
-            return system
+            from config.bifrost_route_backfill import inherited_document
+
+            return await inherited_document(self, system, tenant_id)
         query: dict = {"name": agent_id}
         if tenant_id:
             query["tenant_id"] = tenant_id
@@ -657,11 +664,14 @@ class MongoStorageBackend:
         """Resolve agent (tenant, name) with system-tenant fallback."""
         from config.configuration_resolution import resolve_by_tenant_and_name
 
-        return await resolve_by_tenant_and_name(
+        from config.bifrost_route_backfill import inherited_configuration
+
+        resolved = await resolve_by_tenant_and_name(
             self.agent_configurations,
             tenant_id,
             name,
         )
+        return await inherited_configuration(self, resolved, tenant_id)
 
     async def save_agent_configuration(self, config: dict, actor_id: str | None = None) -> str:
         """Upsert agent by ``(tenant_id, name)``; mint opaque ``_id`` for new docs."""
@@ -2707,7 +2717,10 @@ class MongoStorageBackend:
 
     async def get_tenant_settings(self, tenant_id: str) -> dict | None:
         """Get tenant settings by _id (= tenant_id)."""
-        return await self.tenant_settings.find_one({"_id": tenant_id})
+        from llm.selected_model_routes import read_system_model_routes
+
+        doc = await self.tenant_settings.find_one({"_id": tenant_id})
+        return await read_system_model_routes(self, doc, tenant_id)
 
     async def acquire_project_slot(self, project_id, run_id, attempt_id=None, *, tenant_id=None):
         from storage.project_slots import ProjectSlots
@@ -2967,6 +2980,8 @@ class MongoStorageBackend:
             return value.isoformat()
         if isinstance(value, ObjectId):
             return str(value)
+        if isinstance(value, Decimal128):
+            return float(value.to_decimal())
         if isinstance(value, dict):
             return {k: self._sanitize(v) for k, v in value.items()}
         if isinstance(value, list):
@@ -3551,8 +3566,11 @@ class MongoStorageBackend:
         forked_from_conversation_index: Optional[int] = None,
         *,
         activation: dict | None = None,
+        spend_limit_usd=None,
     ) -> Dict[str, Any]:
         """Create a new run for a project."""
+        from storage.spend_limit import spend_limit_for_storage
+
         doc = {
             "run_id": run_id,
             "project_id": project_id,
@@ -3563,6 +3581,8 @@ class MongoStorageBackend:
             "active": True,
             "created_at": datetime.utcnow(),
             "deleted_at": None,
+            # Snapshot at Run start; mid-run template edits must not move this.
+            "spend_limit_usd": spend_limit_for_storage(spend_limit_usd),
         }
         if activation is not None:
             doc.update(
@@ -3611,6 +3631,7 @@ class MongoStorageBackend:
             "active": doc.get("active", False),
             "created_at": doc.get("created_at"),
             "deleted_at": doc.get("deleted_at"),
+            "spend_limit_usd": doc.get("spend_limit_usd"),
         })
     
     async def list_runs(self, project_id: str, limit: int = 100) -> List[Dict[str, Any]]:
@@ -3632,6 +3653,7 @@ class MongoStorageBackend:
                 "workflow_phase": doc.get("workflow_phase"),
                 "active": doc.get("active", False),
                 "created_at": doc.get("created_at"),
+                "spend_limit_usd": doc.get("spend_limit_usd"),
             })
             for doc in docs
         ]
@@ -3702,12 +3724,18 @@ class MongoStorageBackend:
         from storage.run_activation import RunActivation
 
         async with RunActivation(self, project_id, run_id, creating=True) as activation:
+            parent_limit = None
+            if parent_run_id:
+                parent = await self.get_run(parent_run_id)
+                if parent:
+                    parent_limit = parent.get("spend_limit_usd")
             await self.create_run(
                 project_id,
                 run_id,
                 parent_run_id,
                 forked_from_conversation_index,
                 activation=activation.marker,
+                spend_limit_usd=parent_limit,
             )
             context = (
                 await self.load_context(project_id, run_id=parent_run_id)
@@ -3884,6 +3912,8 @@ class MongoStorageBackend:
         phase: str,
         reason: str | None = None,
         event_payload: dict | None = None,
+        resume_blocked_reason: str | None = None,
+        abort_before_reserve=None,
     ) -> dict:
         from storage.terminal_transition import TerminalTransitions
 
@@ -3895,6 +3925,8 @@ class MongoStorageBackend:
             phase=phase,
             reason=reason,
             event_payload=event_payload,
+            resume_blocked_reason=resume_blocked_reason,
+            abort_before_reserve=abort_before_reserve,
         )
 
     async def has_committed_terminal_transition(
@@ -4031,10 +4063,18 @@ class MongoStorageBackend:
         return True
 
     async def set_run_resume_blocked(self, run_id: str, reason: str) -> None:
-        """Durable marker: rehydrate must not resume after failed terminal persist."""
+        """Set resume blocker when unset or only a transient revert marker."""
         await self.runs.update_one(
-            {"run_id": run_id},
-            {"$set": {"resume_blocked_reason": reason}, "$unset": {"resume_blocked_attempt_id": ""}},
+            {
+                "run_id": run_id,
+                "resume_blocked_reason": {
+                    "$in": [None, "", "revert_in_progress"],
+                },
+            },
+            {
+                "$set": {"resume_blocked_reason": reason},
+                "$unset": {"resume_blocked_attempt_id": ""},
+            },
         )
 
     async def clear_run_resume_blocked(

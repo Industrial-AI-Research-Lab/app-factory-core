@@ -43,6 +43,9 @@ async def main(user_prompt: str, workflow_id: str):
         enable_transactions=os.getenv("MONGODB_ENABLE_TRANSACTIONS", "true").lower() == "true"
     )
     await storage.initialize()
+    from config.migration_runner import run_startup_migrations
+
+    await run_startup_migrations(storage)
     # A CLI project has no tenant, so its run finds a workflow name only among __system__ ones.
     if await resolve_project_workflow(storage, workflow_id, "") is None:
         print(f"❌ Workflow '{workflow_id}' not found. Pass its id, or the name of a __system__ workflow.")

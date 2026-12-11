@@ -37,7 +37,13 @@ class CheckpointRestoreStore:
         return doc.get("checkpoint_restore") if isinstance(doc, dict) else None
 
     async def claim(
-        self, project_id, source_run_id, point_id, *, previous_operation=None
+        self,
+        project_id,
+        source_run_id,
+        point_id,
+        *,
+        previous_operation=None,
+        source_spend_limit_usd=None,
     ):
         op = {
             "run_id": str(uuid4()),
@@ -68,6 +74,10 @@ class CheckpointRestoreStore:
             )
         # The project claim intentionally precedes run creation: a failed write
         # leaves a durable closed gate and cannot cause a second remote restore.
+        # Limit comes from the caller's first source-run read (before claim), so a
+        # later get_run failure cannot strand the project in request-started.
+        from storage.spend_limit import spend_limit_for_storage
+
         telemetry, root_span = prepare_run_trace(project_id, op["run_id"])
         try:
             await self.runs.insert_one(
@@ -81,6 +91,7 @@ class CheckpointRestoreStore:
                     "run_status": "initialized",
                     "created_at": op["created_at"],
                     "deleted_at": None,
+                    "spend_limit_usd": spend_limit_for_storage(source_spend_limit_usd),
                     "telemetry": telemetry,
                 }
             )

@@ -1,4 +1,5 @@
 import math
+from decimal import Decimal
 
 from llm.providers.protocol import ProviderAdapter
 from llm.response_cache import response_cache_headers
@@ -19,6 +20,8 @@ class BifrostAdapter(ProviderAdapter):
         return profile.base_url.rstrip("/") if profile.base_url else "http://localhost:8080/v1"
 
     def native_model_id(self, model_id: str, profile) -> str:
+        if profile.catalog_row is not None and model_id == profile.catalog_row.get("native_model_id"):
+            return model_id
         provider = str(profile.provider_options.get("provider", "openrouter"))
         prefix = provider + "/"
         return model_id if model_id.startswith(prefix) else prefix + model_id
@@ -27,5 +30,5 @@ class BifrostAdapter(ProviderAdapter):
         price = super()._normalize_catalog_price(value, from_pricing=from_pricing)
         if price is None or not from_pricing:
             return price
-        per_million = price * 1_000_000
+        per_million = float(Decimal(str(price)) * Decimal("1000000"))
         return per_million if math.isfinite(per_million) else None

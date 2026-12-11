@@ -10,6 +10,7 @@ from llm.bifrost_endpoint import (
     effective_connection_endpoint,
 )
 from llm.connection_profile import ConnectionProfile
+from llm.selected_model_routes import SelectedModelRoute
 from llm.tenant_endpoint_policy import tenant_connection_requires_public_endpoint
 
 
@@ -224,23 +225,129 @@ async def resolve_connection_profile(
 
 
 async def _resolve_system_model(storage, profile, requested_model):
+    if requested_model and profile.provider_type == "bifrost":
+        if not storage or not getattr(storage, "tenant_llm_connection_store", None):
+            raise ConnectionResolutionError("model_unavailable", "System connection catalog is unavailable")
     if requested_model and getattr(storage, "tenant_llm_connection_store", None):
         status_doc = await storage.db.system_info.find_one({"_id": "llm_system_catalog"})
         generation = status_doc.get("active_catalog_generation") if status_doc else None
+        if profile.provider_type == "bifrost" and not generation:
+            raise ConnectionResolutionError("model_unavailable", "System connection catalog is unavailable")
         if generation:
+            if profile.provider_type == "bifrost":
+                from llm.system_catalog_sync import system_catalog_source_is_current
+
+                if not system_catalog_source_is_current(status_doc):
+                    raise ConnectionResolutionError(
+                        "connection_stale", "System connection catalog belongs to another gateway"
+                    )
             if status_doc.get("catalog_stale"):
                 raise ConnectionResolutionError("connection_stale", "System connection catalog is stale")
             store = storage.tenant_llm_connection_store
-            if "/" in requested_model and hasattr(store, "get_catalog_generation_matches"):
+            if (
+                profile.provider_type != "bifrost"
+                and "/" in requested_model
+                and hasattr(store, "get_catalog_generation_matches")
+            ):
                 rows = await store.get_catalog_generation_matches(
                     "__system__", "system", generation, requested_model
                 )
             else:
                 rows = await store.get_catalog_generation("__system__", "system", generation)
-            match = _select_catalog_row(rows, requested_model)
+            if profile.provider_type == "bifrost":
+                bound_route = (status_doc.get("legacy_model_routes") or {}).get(
+                    requested_model
+                )
+                lookup = (
+                    requested_model
+                    if isinstance(requested_model, SelectedModelRoute)
+                    else (bound_route or requested_model)
+                )
+                exact = [
+                    row
+                    for row in rows
+                    if lookup == row.get("native_model_id")
+                    or (
+                        not isinstance(requested_model, SelectedModelRoute)
+                        and lookup == row.get("canonical_model_id")
+                    )
+                ]
+                if (
+                    not isinstance(requested_model, SelectedModelRoute)
+                    and not bound_route
+                    and "/" in requested_model
+                ):
+                    previous_route = (
+                        (status_doc.get("legacy_routing_provider") or "")
+                        + "/"
+                        + requested_model
+                    )
+                    if exact and any(
+                        row.get("native_model_id") == previous_route for row in rows
+                    ):
+                        raise ConnectionResolutionError(
+                            "ambiguous_model",
+                            "The saved model has no confirmed route binding",
+                        )
+                if len(exact) > 1:
+                    raise ConnectionResolutionError("ambiguous_model", "Multiple system routes match the requested model")
+                match = exact[0] if exact else None
+                if (
+                    match is None
+                    and not bound_route
+                    and not isinstance(requested_model, SelectedModelRoute)
+                    and "/" not in requested_model
+                ):
+                    legacy_provider = status_doc.get("legacy_routing_provider")
+                    if not legacy_provider:
+                        raise ConnectionResolutionError("ambiguous_model", "The previous system route is unknown")
+                    bound_route = (status_doc.get("legacy_model_routes") or {}).get(requested_model)
+                    if bound_route:
+                        legacy_matches = _matching_catalog_rows(rows, bound_route)
+                    else:
+                        legacy_matches = [
+                            row for row in rows
+                            if row.get("native_model_id", "").startswith(legacy_provider + "/")
+                            and row["native_model_id"].rsplit("/", 1)[-1] == requested_model
+                        ]
+                    if len(legacy_matches) > 1:
+                        raise ConnectionResolutionError("ambiguous_model", "The previous system route is ambiguous")
+                    if legacy_matches:
+                        match = legacy_matches[0]
+                if (
+                    match is None
+                    and not bound_route
+                    and not isinstance(requested_model, SelectedModelRoute)
+                    and requested_model.count("/") == 1
+                ):
+                    from config.bifrost_route_backfill import pin_model
+
+                    provider = status_doc.get("legacy_routing_provider")
+                    if provider and requested_model.split("/", 1)[0] not in (
+                        status_doc.get("known_routing_providers") or []
+                    ):
+                        target = pin_model(requested_model, provider, rows)
+                        if target != requested_model:
+                            legacy_matches = _matching_catalog_rows(rows, target)
+                            if len(legacy_matches) > 1:
+                                raise ConnectionResolutionError(
+                                    "ambiguous_model",
+                                    "The previous system route is ambiguous",
+                                )
+                            match = legacy_matches[0] if legacy_matches else None
+            else:
+                match = _select_catalog_row(rows, requested_model)
             if match:
                 profile = replace(profile, catalog_row=match)
-                return profile, match["native_model_id"], profile.fallback_models
+                return (
+                    profile,
+                    (
+                        SelectedModelRoute(match["native_model_id"])
+                        if profile.provider_type == "bifrost"
+                        else match["native_model_id"]
+                    ),
+                    profile.fallback_models,
+                )
             raise ConnectionResolutionError("model_unavailable", "System connection catalog has no matching model")
     return profile, requested_model, profile.fallback_models
 

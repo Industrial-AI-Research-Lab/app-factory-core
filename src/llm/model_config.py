@@ -15,6 +15,7 @@ from typing import Dict, Any, Optional, List, Tuple
 from dataclasses import dataclass, field, replace
 from enum import Enum
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -349,6 +350,7 @@ class ModelConfigRegistry:
         *,
         catalog_reasoning: Optional[Dict[str, Any]] = None,
         has_catalog_metadata: bool = False,
+        catalog_only: bool = False,
     ) -> ModelConfig:
         """
         Get configuration for a model.
@@ -356,9 +358,15 @@ class ModelConfigRegistry:
         Falls back to a generic config if model not explicitly configured.
         """
         # Normalize model ID (handle provider prefixes)
-        normalized = self._normalize_model_id(model_id)
+        normalized = model_id if catalog_only else self._normalize_model_id(model_id)
 
-        if normalized in self._configs:
+        if catalog_only:
+            config = ModelConfig(
+                model_id=normalized,
+                display_name=normalized.rsplit("/", 1)[-1],
+                provider=normalized.split("/", 1)[0],
+            )
+        elif normalized in self._configs:
             config = self._configs[normalized]
             # Apply runtime overrides if any
             if normalized in self._runtime_overrides:
@@ -369,20 +377,25 @@ class ModelConfigRegistry:
             # Create generic config for unknown models
             config = self._create_generic_config(normalized)
 
-        return self._apply_catalog_capabilities(
+        config = self._apply_catalog_capabilities(
             config,
             supported_parameters,
             catalog_reasoning=catalog_reasoning,
             has_catalog_metadata=has_catalog_metadata,
         )
+        if catalog_only and normalized in self._runtime_overrides:
+            config = self._apply_overrides(config, self._runtime_overrides[normalized])
+        return config
 
     def has_config(self, model_id: str) -> bool:
         """Return whether a model resolves to an explicitly registered config."""
         return self._normalize_model_id(model_id) in self._configs
 
-    def set_reasoning_enabled(self, model_id: str, enabled: bool):
+    def set_reasoning_enabled(
+        self, model_id: str, enabled: bool, *, catalog_only: bool = False
+    ):
         """Enable/disable reasoning for a model at runtime"""
-        normalized = self._normalize_model_id(model_id)
+        normalized = model_id if catalog_only else self._normalize_model_id(model_id)
         self._runtime_overrides.setdefault(normalized, {})[
             "reasoning_enabled"
         ] = enabled
@@ -440,7 +453,10 @@ class ModelConfigRegistry:
     ) -> ModelConfig:
         """Return a config enriched with exact catalog parameter contracts."""
         if has_catalog_metadata:
-            supports_temperature = "temperature" in (supported_parameters or [])
+            supports_temperature = (
+                "temperature" in supported_parameters
+                if supported_parameters is not None else None
+            )
             # force_temperature reflects a deliberate, locally-known provider
             # constraint (e.g. "OpenAI requires temperature=1 for gpt-5-*")
             # — it must survive the catalog merge regardless of whether this
@@ -599,6 +615,31 @@ async def get_context_length_from_cache(model_id: str, storage=None) -> Optional
         storage = deps.get_storage()
     if not storage:
         return None
+    from llm.connection_profile import current_connection_profile
+
+    profile = current_connection_profile()
+    if (
+        os.getenv("USE_BIFROST", "false").lower() == "true"
+        and (profile is None or profile.slug == "system")
+    ):
+        try:
+            status = await storage.db.system_info.find_one({"_id": "llm_system_catalog"})
+            generation = status.get("active_catalog_generation") if status else None
+            if not generation or status.get("catalog_stale"):
+                return None
+            rows = await storage.tenant_llm_connection_store.get_catalog_generation(
+                "__system__", "system", generation
+            )
+            matches = [
+                row for row in rows
+                if model_id in (row.get("native_model_id"), row.get("canonical_model_id"))
+            ]
+            if len(matches) != 1:
+                return None
+            length = matches[0].get("context_length")
+            return int(length) if length is not None and int(length) > 0 else None
+        except (AttributeError, TypeError, ValueError):
+            return None
     from llm.catalog_settings import openrouter_catalog_enabled
 
     if not openrouter_catalog_enabled():

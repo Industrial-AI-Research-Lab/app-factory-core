@@ -74,13 +74,21 @@ def _same_run(project_id: str, run_id: str | None) -> bool:
 async def run_trace_scope(
     storage, tracer: AppFactoryTracer, project_id: str, run_id: str | None
 ) -> AsyncIterator[None]:
-    if not tracer.enabled or not tracer.tracer or _same_run(project_id, run_id):
+    if _same_run(project_id, run_id):
         yield
+        return
+
+    # Bind run identity even when OTEL is off: record_llm_spend reads it to meter LLM calls.
+    identity_token = _bind_context(RunTraceContext(project_id, run_id, None))
+    if not tracer.enabled or not tracer.tracer:
+        try:
+            yield
+        finally:
+            _reset_context(identity_token)
         return
 
     from opentelemetry import context as otel_context, trace
 
-    identity_token = _bind_context(RunTraceContext(project_id, run_id, None))
     attached_token = None
     context_token = None
     try:

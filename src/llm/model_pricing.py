@@ -50,3 +50,41 @@ def resolve_price(
             return PriceResolution(reference, "openrouter_ref")
 
     return PriceResolution(None, "unknown")
+
+
+def calculate_call_cost(
+    input_rate_per_million: object,
+    output_rate_per_million: object,
+    input_tokens: object,
+    output_tokens: object,
+) -> float | None:
+    """Return USD only when every token-bearing side has a known rate."""
+    try:
+        counts = (int(input_tokens), int(output_tokens))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if any(count < 0 for count in counts):
+        return None
+    rates = (
+        _valid_price(input_rate_per_million),
+        _valid_price(output_rate_per_million),
+    )
+    if any(count > 0 and rate is None for count, rate in zip(counts, rates)):
+        return None
+    cost = sum(
+        Decimal(str(rate or 0)) * Decimal(count) / Decimal(1_000_000)
+        for count, rate in zip(counts, rates)
+    )
+    return float(cost)
+
+
+def reported_call_cost(usage: object) -> float | None:
+    cost = (
+        usage.get("cost") if isinstance(usage, dict) else getattr(usage, "cost", None)
+    )
+    total = (
+        cost.get("total_cost")
+        if isinstance(cost, dict)
+        else getattr(cost, "total_cost", None)
+    )
+    return _valid_price(total)
