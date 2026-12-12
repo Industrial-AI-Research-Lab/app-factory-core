@@ -1,0 +1,14 @@
+# AppFactory API for the stand's agent chain (system_chain.py). Unlike the root Dockerfile it installs no sandbox tooling
+# (Docker, kubectl, container-use, Dagger): the stand runs with CONTAINER_USE_ENABLED=false.
+FROM python:3.11-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PYTHONPATH=/app/src
+WORKDIR /app
+COPY src/requirements.txt /app/requirements.txt
+RUN pip install --upgrade pip && pip install -r /app/requirements.txt
+COPY src /app/src
+COPY docs/contracts/a2a /app/docs/contracts/a2a
+RUN useradd --uid 10001 --create-home AppFactory && mkdir -p /tmp/repositories && chown -R AppFactory /app /tmp/repositories
+USER 10001:10001
+ENV CONTAINER_USE_ENABLED=false REPOSITORIES_ROOT=/tmp/repositories
+EXPOSE 8000
+CMD ["python", "-m", "uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]

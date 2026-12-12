@@ -1,0 +1,24 @@
+# Only inputs used by the Dockerfile may enter the builder: no .git, .env, keys, reports or certificates.
+**
+!mcp/shared_code/stand/requirements.txt
+!mcp/shared_code/conftest.py
+!mcp/shared_code/pytest.ini
+!mcp/shared_code/test_support/*.py
+!mcp/shared_code/stand/*.py
+!mcp/shared_code/stand/*.toml
+!mcp/shared_code/stand/tests/*.py
+!docs/contracts/mcp/*.json
+!mcp/shared_code/samples/oil-gas/*.json
+!mcp/shared_code/samples/oil-gas/*.py
+!examples/configurations/oil-gas/oil-gas-mcp-bundle.json
+!mcp/shared_code/samples/oil-gas/small/*.json
+!mcp/*/scripts/*
+!mcp/*/server/src/**
+!mcp/shared_code/mcp_transport/**
+**/__pycache__/**
+**/.pytest_cache/**
+**/*.pyc
+**/.env
+**/.env.*
+**/*.pem
+**/*.key

@@ -1,0 +1,107 @@
+{
+  "schema_version": "project-graph/v1",
+  "hierarchy": [
+    {
+      "id": "O1",
+      "name": "Oil field",
+      "level": 1
+    },
+    {
+      "id": "S1",
+      "name": "Pump station",
+      "level": 2,
+      "parent_id": "O1"
+    },
+    {
+      "id": "B1",
+      "name": "Construction",
+      "level": 3,
+      "parent_id": "S1"
+    }
+  ],
+  "works": [
+    {
+      "id": "A1",
+      "name": "Prepare construction site",
+      "volume": 20,
+      "measurement": "m2",
+      "hierarchy_id": "B1",
+      "edges": []
+    },
+    {
+      "id": "A2",
+      "name": "Pour concrete foundation",
+      "volume": 10,
+      "measurement": "m3",
+      "hierarchy_id": "B1",
+      "edges": [
+        [
+          "A1",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "A3",
+      "name": "Weld pipeline",
+      "volume": 30,
+      "measurement": "m",
+      "hierarchy_id": "B1",
+      "edges": [
+        [
+          "A1",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "A4",
+      "name": "Install pumping equipment",
+      "volume": 2,
+      "measurement": "pcs",
+      "hierarchy_id": "B1",
+      "edges": [
+        [
+          "A2",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "A5",
+      "name": "Test pipeline pressure",
+      "volume": 30,
+      "measurement": "m",
+      "hierarchy_id": "B1",
+      "edges": [
+        [
+          "A3",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "A6",
+      "name": "Commission pumping station",
+      "volume": 1,
+      "measurement": "pcs",
+      "hierarchy_id": "B1",
+      "edges": [
+        [
+          "A4",
+          "FS",
+          0
+        ],
+        [
+          "A5",
+          "FS",
+          0
+        ]
+      ]
+    }
+  ]
+}

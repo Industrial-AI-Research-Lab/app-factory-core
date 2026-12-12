@@ -1,0 +1,1246 @@
+{
+  "schema_version": "project-graph/v1",
+  "hierarchy": [
+    {
+      "id": "OCC-01",
+      "name": "Кустовая площадка К-12",
+      "level": 1
+    },
+    {
+      "id": "OCC-01/OSE-01",
+      "name": "Подготовительные работы",
+      "level": 2,
+      "parent_id": "OCC-01"
+    },
+    {
+      "id": "OCC-01/OSE-01/BWD-ГП",
+      "name": "Генплан",
+      "level": 3,
+      "parent_id": "OCC-01/OSE-01"
+    },
+    {
+      "id": "OCC-01/OSE-01/BWD-КЖ",
+      "name": "Конструкции железобетонные",
+      "level": 3,
+      "parent_id": "OCC-01/OSE-01"
+    },
+    {
+      "id": "OCC-01/OSE-01/BWD-НВК",
+      "name": "Водопровод и канализация",
+      "level": 3,
+      "parent_id": "OCC-01/OSE-01"
+    },
+    {
+      "id": "OCC-01/OSE-01/BWD-АС",
+      "name": "Архитектурно-строительные решения",
+      "level": 3,
+      "parent_id": "OCC-01/OSE-01"
+    },
+    {
+      "id": "OCC-01/OSE-01/BWD-ЭОМ",
+      "name": "Электроснабжение",
+      "level": 3,
+      "parent_id": "OCC-01/OSE-01"
+    },
+    {
+      "id": "OCC-02",
+      "name": "Фонд скважин",
+      "level": 1
+    },
+    {
+      "id": "OCC-02/OSE-02",
+      "name": "Бурение",
+      "level": 2,
+      "parent_id": "OCC-02"
+    },
+    {
+      "id": "OCC-02/OSE-02/BWD-ТХ",
+      "name": "Технология",
+      "level": 3,
+      "parent_id": "OCC-02/OSE-02"
+    },
+    {
+      "id": "OCC-02/OSE-03",
+      "name": "Освоение скважин",
+      "level": 2,
+      "parent_id": "OCC-02"
+    },
+    {
+      "id": "OCC-02/OSE-03/BWD-ТХ",
+      "name": "Технология",
+      "level": 3,
+      "parent_id": "OCC-02/OSE-03"
+    },
+    {
+      "id": "OCC-03",
+      "name": "Объекты обустройства",
+      "level": 1
+    },
+    {
+      "id": "OCC-03/OSE-04",
+      "name": "Строительные работы",
+      "level": 2,
+      "parent_id": "OCC-03"
+    },
+    {
+      "id": "OCC-03/OSE-04/BWD-ГП",
+      "name": "Генплан",
+      "level": 3,
+      "parent_id": "OCC-03/OSE-04"
+    },
+    {
+      "id": "OCC-03/OSE-04/BWD-АС",
+      "name": "Архитектурно-строительные решения",
+      "level": 3,
+      "parent_id": "OCC-03/OSE-04"
+    },
+    {
+      "id": "OCC-03/OSE-04/BWD-КЖ",
+      "name": "Конструкции железобетонные",
+      "level": 3,
+      "parent_id": "OCC-03/OSE-04"
+    },
+    {
+      "id": "OCC-03/OSE-04/BWD-КМ",
+      "name": "Конструкции металлические",
+      "level": 3,
+      "parent_id": "OCC-03/OSE-04"
+    },
+    {
+      "id": "OCC-03/OSE-05",
+      "name": "Монтаж оборудования",
+      "level": 2,
+      "parent_id": "OCC-03"
+    },
+    {
+      "id": "OCC-03/OSE-05/BWD-ТХ",
+      "name": "Технология",
+      "level": 3,
+      "parent_id": "OCC-03/OSE-05"
+    },
+    {
+      "id": "OCC-03/OSE-05/BWD-ЭОМ",
+      "name": "Электроснабжение",
+      "level": 3,
+      "parent_id": "OCC-03/OSE-05"
+    },
+    {
+      "id": "OCC-03/OSE-05/BWD-АК",
+      "name": "Автоматизация",
+      "level": 3,
+      "parent_id": "OCC-03/OSE-05"
+    },
+    {
+      "id": "OCC-03/OSE-05/BWD-АС",
+      "name": "Архитектурно-строительные решения",
+      "level": 3,
+      "parent_id": "OCC-03/OSE-05"
+    },
+    {
+      "id": "OCC-03/OSE-05/BWD-ГП",
+      "name": "Генплан",
+      "level": 3,
+      "parent_id": "OCC-03/OSE-05"
+    },
+    {
+      "id": "OCC-04",
+      "name": "Линейная часть",
+      "level": 1
+    },
+    {
+      "id": "OCC-04/OSE-06",
+      "name": "Трубопроводные работы",
+      "level": 2,
+      "parent_id": "OCC-04"
+    },
+    {
+      "id": "OCC-04/OSE-06/BWD-ГП",
+      "name": "Генплан",
+      "level": 3,
+      "parent_id": "OCC-04/OSE-06"
+    },
+    {
+      "id": "OCC-04/OSE-06/BWD-ТХ",
+      "name": "Технология",
+      "level": 3,
+      "parent_id": "OCC-04/OSE-06"
+    },
+    {
+      "id": "OCC-04/OSE-06/BWD-ЭОМ",
+      "name": "Электроснабжение",
+      "level": 3,
+      "parent_id": "OCC-04/OSE-06"
+    },
+    {
+      "id": "OCC-05",
+      "name": "Пусковой комплекс",
+      "level": 1
+    },
+    {
+      "id": "OCC-05/OSE-07",
+      "name": "Пусконаладка",
+      "level": 2,
+      "parent_id": "OCC-05"
+    },
+    {
+      "id": "OCC-05/OSE-07/BWD-АК",
+      "name": "Автоматизация",
+      "level": 3,
+      "parent_id": "OCC-05/OSE-07"
+    },
+    {
+      "id": "OCC-05/OSE-07/BWD-ТХ",
+      "name": "Технология",
+      "level": 3,
+      "parent_id": "OCC-05/OSE-07"
+    },
+    {
+      "id": "OCC-05/OSE-07/BWD-АС",
+      "name": "Архитектурно-строительные решения",
+      "level": 3,
+      "parent_id": "OCC-05/OSE-07"
+    },
+    {
+      "id": "OCC-05/OSE-07/BWD-ГП",
+      "name": "Генплан",
+      "level": 3,
+      "parent_id": "OCC-05/OSE-07"
+    }
+  ],
+  "works": [
+    {
+      "id": "W001",
+      "name": "Планировка  площдки",
+      "volume": 12000,
+      "measurement": "m2",
+      "hierarchy_id": "OCC-01/OSE-01/BWD-ГП",
+      "edges": []
+    },
+    {
+      "id": "W002",
+      "name": "СВАЙНЫЕ работы",
+      "volume": 180,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-01/OSE-01/BWD-КЖ",
+      "edges": [
+        [
+          "W001",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W003",
+      "name": "беттонная подготовка",
+      "volume": 240,
+      "measurement": "m3",
+      "hierarchy_id": "OCC-01/OSE-01/BWD-КЖ",
+      "edges": [
+        [
+          "W002",
+          "FS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W004",
+      "name": "Времянка дорога",
+      "volume": 1.2,
+      "measurement": "km",
+      "hierarchy_id": "OCC-01/OSE-01/BWD-ГП",
+      "edges": [
+        [
+          "W002",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W005",
+      "name": "Дренаж  и водоотвод",
+      "volume": 850,
+      "measurement": "m",
+      "hierarchy_id": "OCC-01/OSE-01/BWD-НВК",
+      "edges": [
+        [
+          "W003",
+          "FS",
+          0
+        ],
+        [
+          "W004",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W006",
+      "name": "Фундамент заливка",
+      "volume": 320,
+      "measurement": "m3",
+      "hierarchy_id": "OCC-01/OSE-01/BWD-КЖ",
+      "edges": [
+        [
+          "W005",
+          "FS",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W007",
+      "name": "обратная засыпка пазух",
+      "volume": 1500,
+      "measurement": "m3",
+      "hierarchy_id": "OCC-01/OSE-01/BWD-ГП",
+      "edges": [
+        [
+          "W005",
+          "SS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W008",
+      "name": "Гидроизоляция фунд-та",
+      "volume": 900,
+      "measurement": "m2",
+      "hierarchy_id": "OCC-01/OSE-01/BWD-АС",
+      "edges": [
+        [
+          "W006",
+          "FF",
+          2
+        ],
+        [
+          "W007",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W009",
+      "name": "Ограждение стройплощадки",
+      "volume": 640,
+      "measurement": "m",
+      "hierarchy_id": "OCC-01/OSE-01/BWD-ГП",
+      "edges": [
+        [
+          "W008",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W010",
+      "name": "Временное электроснабжение",
+      "volume": 4,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-01/OSE-01/BWD-ЭОМ",
+      "edges": [
+        [
+          "W009",
+          "FS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W011",
+      "name": "Мобилизация БУ",
+      "volume": 1,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-02/OSE-02/BWD-ТХ",
+      "edges": [
+        [
+          "W010",
+          "FS",
+          3
+        ]
+      ]
+    },
+    {
+      "id": "W012",
+      "name": "Бурение кондуктора",
+      "volume": 320,
+      "measurement": "m",
+      "hierarchy_id": "OCC-02/OSE-02/BWD-ТХ",
+      "edges": [
+        [
+          "W011",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W013",
+      "name": "Цементирование кондуктора",
+      "volume": 45,
+      "measurement": "m3",
+      "hierarchy_id": "OCC-02/OSE-02/BWD-ТХ",
+      "edges": [
+        [
+          "W012",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W014",
+      "name": "бурение осн. ствола",
+      "volume": 2400,
+      "measurement": "m",
+      "hierarchy_id": "OCC-02/OSE-02/BWD-ТХ",
+      "edges": [
+        [
+          "W013",
+          "FS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W015",
+      "name": "Каротаж ГИС",
+      "volume": 12,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-02/OSE-02/BWD-ТХ",
+      "edges": [
+        [
+          "W014",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W016",
+      "name": "Пригот. бурового раствора",
+      "volume": 600,
+      "measurement": "m3",
+      "hierarchy_id": "OCC-02/OSE-02/BWD-ТХ",
+      "edges": [
+        [
+          "W014",
+          "SS",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W017",
+      "name": "Спуск экспл. колонны",
+      "volume": 2350,
+      "measurement": "m",
+      "hierarchy_id": "OCC-02/OSE-02/BWD-ТХ",
+      "edges": [
+        [
+          "W015",
+          "FS",
+          0
+        ],
+        [
+          "W016",
+          "FF",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W018",
+      "name": "Цементирование колонны",
+      "volume": 120,
+      "measurement": "m3",
+      "hierarchy_id": "OCC-02/OSE-02/BWD-ТХ",
+      "edges": [
+        [
+          "W017",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W019",
+      "name": "Перфорация пласта",
+      "volume": 24,
+      "measurement": "m",
+      "hierarchy_id": "OCC-02/OSE-03/BWD-ТХ",
+      "edges": [
+        [
+          "W018",
+          "FS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W020",
+      "name": "Освоение вызов притока",
+      "volume": 6,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-02/OSE-03/BWD-ТХ",
+      "edges": [
+        [
+          "W019",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W021",
+      "name": "Монтаж фонтанной арматуры",
+      "volume": 6,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-02/OSE-03/BWD-ТХ",
+      "edges": [
+        [
+          "W020",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W022",
+      "name": "Обвязка устья",
+      "volume": 180,
+      "measurement": "m",
+      "hierarchy_id": "OCC-02/OSE-03/BWD-ТХ",
+      "edges": [
+        [
+          "W021",
+          "FS",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W023",
+      "name": "Испытание герметичности",
+      "volume": 6,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-02/OSE-03/BWD-ТХ",
+      "edges": [
+        [
+          "W022",
+          "FS",
+          0
+        ],
+        [
+          "W020",
+          "SS",
+          3
+        ]
+      ]
+    },
+    {
+      "id": "W024",
+      "name": "Демонтаж БУ",
+      "volume": 1,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-02/OSE-03/BWD-ТХ",
+      "edges": [
+        [
+          "W023",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W025",
+      "name": "Разбивка осей зданий",
+      "volume": 24,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-03/OSE-04/BWD-ГП",
+      "edges": [
+        [
+          "W010",
+          "FS",
+          5
+        ]
+      ]
+    },
+    {
+      "id": "W026",
+      "name": "Земляные работы котлован",
+      "volume": 4800,
+      "measurement": "m3",
+      "hierarchy_id": "OCC-03/OSE-04/BWD-АС",
+      "edges": [
+        [
+          "W025",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W027",
+      "name": "Устройство фундаментов УПН",
+      "volume": 640,
+      "measurement": "m3",
+      "hierarchy_id": "OCC-03/OSE-04/BWD-КЖ",
+      "edges": [
+        [
+          "W026",
+          "FS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W028",
+      "name": "Монтаж металлоконструкций",
+      "volume": 420,
+      "measurement": "t",
+      "hierarchy_id": "OCC-03/OSE-04/BWD-КМ",
+      "edges": [
+        [
+          "W027",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W029",
+      "name": "Огнезащита м/к",
+      "volume": 3200,
+      "measurement": "m2",
+      "hierarchy_id": "OCC-03/OSE-04/BWD-АС",
+      "edges": [
+        [
+          "W028",
+          "SS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W030",
+      "name": "Стеновые панели монтаж",
+      "volume": 2800,
+      "measurement": "m2",
+      "hierarchy_id": "OCC-03/OSE-04/BWD-АС",
+      "edges": [
+        [
+          "W028",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W031",
+      "name": "Кровля  устройство",
+      "volume": 1900,
+      "measurement": "m2",
+      "hierarchy_id": "OCC-03/OSE-04/BWD-АС",
+      "edges": [
+        [
+          "W029",
+          "FF",
+          2
+        ],
+        [
+          "W030",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W032",
+      "name": "Полы пром. покрытие",
+      "volume": 2400,
+      "measurement": "m2",
+      "hierarchy_id": "OCC-03/OSE-04/BWD-АС",
+      "edges": [
+        [
+          "W031",
+          "FS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W033",
+      "name": "Монтаж сепараторов",
+      "volume": 8,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-03/OSE-05/BWD-ТХ",
+      "edges": [
+        [
+          "W032",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W034",
+      "name": "Монтаж насосов",
+      "volume": 14,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-03/OSE-05/BWD-ТХ",
+      "edges": [
+        [
+          "W033",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W035",
+      "name": "Обвязка технологическая",
+      "volume": 1250,
+      "measurement": "m",
+      "hierarchy_id": "OCC-03/OSE-05/BWD-ТХ",
+      "edges": [
+        [
+          "W034",
+          "FS",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W036",
+      "name": "Сварка стыков контроль",
+      "volume": 320,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-03/OSE-05/BWD-ТХ",
+      "edges": [
+        [
+          "W035",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W037",
+      "name": "Электромонтаж ЭОМ",
+      "volume": 36,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-03/OSE-05/BWD-ЭОМ",
+      "edges": [
+        [
+          "W036",
+          "FS",
+          0
+        ],
+        [
+          "W034",
+          "SS",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W038",
+      "name": "КИПиА монтаж",
+      "volume": 120,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-03/OSE-05/BWD-АК",
+      "edges": [
+        [
+          "W037",
+          "FS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W039",
+      "name": "Антикоррозийная защита",
+      "volume": 2100,
+      "measurement": "m2",
+      "hierarchy_id": "OCC-03/OSE-05/BWD-АС",
+      "edges": [
+        [
+          "W038",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W040",
+      "name": "Благоустройство территории",
+      "volume": 8000,
+      "measurement": "m2",
+      "hierarchy_id": "OCC-03/OSE-05/BWD-ГП",
+      "edges": [
+        [
+          "W039",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W041",
+      "name": "Разбивка трассы труб-да",
+      "volume": 8.4,
+      "measurement": "km",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ГП",
+      "edges": [
+        [
+          "W025",
+          "FS",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W042",
+      "name": "Срезка плодородного слоя",
+      "volume": 8400,
+      "measurement": "m3",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ГП",
+      "edges": [
+        [
+          "W041",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W043",
+      "name": "Разработка траншеии",
+      "volume": 12600,
+      "measurement": "m3",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ТХ",
+      "edges": [
+        [
+          "W042",
+          "FS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W044",
+      "name": "Сварка плети",
+      "volume": 8400,
+      "measurement": "m",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ТХ",
+      "edges": [
+        [
+          "W043",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W045",
+      "name": "Изоляция стыков ТИ",
+      "volume": 420,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ТХ",
+      "edges": [
+        [
+          "W044",
+          "SS",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W046",
+      "name": "Укладка труб-да в траншею",
+      "volume": 8400,
+      "measurement": "m",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ТХ",
+      "edges": [
+        [
+          "W044",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W047",
+      "name": "Засыпка с уплотнением",
+      "volume": 12600,
+      "measurement": "m3",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ГП",
+      "edges": [
+        [
+          "W045",
+          "FF",
+          1
+        ],
+        [
+          "W046",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W048",
+      "name": "Переходы через дороги",
+      "volume": 6,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ТХ",
+      "edges": [
+        [
+          "W047",
+          "FS",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W049",
+      "name": "Монтаж задвижек УЗА",
+      "volume": 18,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ТХ",
+      "edges": [
+        [
+          "W048",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W050",
+      "name": "Опрессовка участков",
+      "volume": 8.4,
+      "measurement": "km",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ТХ",
+      "edges": [
+        [
+          "W049",
+          "FS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W051",
+      "name": "Очистка и осушка",
+      "volume": 8.4,
+      "measurement": "km",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ТХ",
+      "edges": [
+        [
+          "W050",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W052",
+      "name": "ЭХЗ монтаж",
+      "volume": 12,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ЭОМ",
+      "edges": [
+        [
+          "W051",
+          "FS",
+          0
+        ],
+        [
+          "W049",
+          "SS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W053",
+      "name": "Рекультивация полосы",
+      "volume": 8.4,
+      "measurement": "km",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ГП",
+      "edges": [
+        [
+          "W052",
+          "FF",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W054",
+      "name": "Знаки и маркеры",
+      "volume": 120,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-04/OSE-06/BWD-ГП",
+      "edges": [
+        [
+          "W053",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W055",
+      "name": "Индивидуальные испытания",
+      "volume": 42,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-АК",
+      "edges": [
+        [
+          "W024",
+          "FS",
+          2
+        ],
+        [
+          "W040",
+          "FS",
+          2
+        ],
+        [
+          "W054",
+          "FS",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W056",
+      "name": "Промывка систем",
+      "volume": 1250,
+      "measurement": "m",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-ТХ",
+      "edges": [
+        [
+          "W055",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W057",
+      "name": "Продувка азотом",
+      "volume": 1250,
+      "measurement": "m",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-ТХ",
+      "edges": [
+        [
+          "W056",
+          "FS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W058",
+      "name": "Настройка КИПиА",
+      "volume": 120,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-АК",
+      "edges": [
+        [
+          "W057",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W059",
+      "name": "Наладка АСУ ТП",
+      "volume": 36,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-АК",
+      "edges": [
+        [
+          "W058",
+          "SS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W060",
+      "name": "Комплексное опробование",
+      "volume": 72,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-ТХ",
+      "edges": [
+        [
+          "W059",
+          "FF",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W061",
+      "name": "Вывод на режим",
+      "volume": 7,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-ТХ",
+      "edges": [
+        [
+          "W060",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W062",
+      "name": "Замеры дебитов",
+      "volume": 6,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-ТХ",
+      "edges": [
+        [
+          "W061",
+          "FS",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W063",
+      "name": "Анализ проб нефти",
+      "volume": 24,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-ТХ",
+      "edges": [
+        [
+          "W062",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W064",
+      "name": "Устранение замечаний",
+      "volume": 60,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-АС",
+      "edges": [
+        [
+          "W063",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W065",
+      "name": "Повторные испытания",
+      "volume": 18,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-АК",
+      "edges": [
+        [
+          "W064",
+          "FS",
+          1
+        ],
+        [
+          "W062",
+          "SS",
+          2
+        ]
+      ]
+    },
+    {
+      "id": "W066",
+      "name": "Обучение персонала",
+      "volume": 40,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-ТХ",
+      "edges": [
+        [
+          "W065",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W067",
+      "name": "Исполнит. документация",
+      "volume": 70,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-ГП",
+      "edges": [
+        [
+          "W066",
+          "FS",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W068",
+      "name": "Приемка рабочей комиссией",
+      "volume": 1,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-ГП",
+      "edges": [
+        [
+          "W067",
+          "FF",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W069",
+      "name": "Приемка гос. комиссией",
+      "volume": 1,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-ГП",
+      "edges": [
+        [
+          "W068",
+          "FS",
+          1
+        ]
+      ]
+    },
+    {
+      "id": "W070",
+      "name": "Передача в эксплуатацию",
+      "volume": 1,
+      "measurement": "pcs",
+      "hierarchy_id": "OCC-05/OSE-07/BWD-ГП",
+      "edges": [
+        [
+          "W069",
+          "FS",
+          0
+        ],
+        [
+          "W067",
+          "FS",
+          3
+        ]
+      ]
+    }
+  ]
+}

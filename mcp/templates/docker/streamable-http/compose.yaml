@@ -1,0 +1,19 @@
+services:
+  hello-world:
+    build: .
+    ports:
+      - "18080:8080"
+    environment:
+      PORT: "8080"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket; s=socket.create_connection(('127.0.0.1',8080),3); s.close()",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s

@@ -1,0 +1,20 @@
+# Addresses of the stand dependencies on the internal network of compose.yaml. The range looks public on purpose:
+# the services refuse to download from private addresses. Throwaway credentials only.
+
+[s3]                      # object storage: Semantic and Planning write, Planning and works-csv read
+endpoint = "https://93.184.218.10:9000"
+access_key = "standadmin"
+secret_key = "standadmin-secret"
+ca_bundle = "/certs/public.crt"   # the stand certificate is self-signed
+region = "us-east-1"
+bucket_artifacts = "artifacts"        # Semantic output, Planning input
+bucket_inputs = "inputs"              # tables prepared by the scenarios
+bucket_results = "results"            # Planning output, works-csv output
+
+[jev]                     # Semantic: typed choice (TypeSafe AI Jev)
+base_url = "http://93.184.218.14:8080"
+api_key = "stand-key"
+
+[csv_https]               # Planning and works-csv: a CSV served over HTTPS
+base_url = "https://93.184.218.15:8443"
+ca_bundle = "/certs/public.crt"

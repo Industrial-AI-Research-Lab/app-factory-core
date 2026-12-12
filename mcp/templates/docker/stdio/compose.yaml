@@ -1,0 +1,7 @@
+services:
+  hello-world:
+    build: .
+    image: mcp-hello-world-stdio:local
+    stdin_open: true
+    tty: false
+    # No ports: AppFactory uses `docker run --rm -i <image>`.
