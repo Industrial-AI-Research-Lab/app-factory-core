@@ -1,0 +1,7 @@
+# Client of the stand (Dockerfile): MCP client, S3, test tooling.
+mcp[cli]==1.23.3
+pydantic==2.11.9
+boto3>=1.34
+requests>=2.31
+cryptography
+pytest==9.0.2

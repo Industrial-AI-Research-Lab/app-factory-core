@@ -1,0 +1,5 @@
+mcp[cli]==1.16.0
+uvicorn[standard]>=0.30.0
+# MCP 1.16 imports eval_type_backport from pydantic._internal._typing_extra, where Pydantic 2.14 removed it.
+pydantic>=2.11.0,<2.14
+httpx==0.28.1

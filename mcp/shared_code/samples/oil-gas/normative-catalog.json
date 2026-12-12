@@ -1,0 +1,54 @@
+{
+  "schema": "normative-catalog/v1",
+  "catalog_id": "synthetic-oilgas",
+  "version": "0.1-synthetic",
+  "works": [
+    {"work_id": "OG-EXC-TRENCH", "unit": "m3", "name": "Разработка траншеи экскаватором", "category": "Земляные работы", "variants": [
+      {"variant_id": "v1", "crew": {"Машинист экскаватора": 1, "Рабочий": 2}, "duration": {"basis": "per_unit", "days": 0.02}},
+      {"variant_id": "v2", "crew": {"Машинист экскаватора": 2, "Рабочий": 3}, "duration": {"basis": "per_unit", "days": 0.012}}
+    ]},
+    {"work_id": "OG-BACKFILL", "unit": "m3", "name": "Обратная засыпка траншеи", "category": "Земляные работы", "variants": [
+      {"variant_id": "v1", "crew": {"Машинист бульдозера": 1, "Рабочий": 1}, "duration": {"basis": "per_unit", "days": 0.01}}
+    ]},
+    {"work_id": "OG-PIPE-LAY", "unit": "m", "name": "Укладка трубопровода в траншею", "category": "Трубопроводы", "variants": [
+      {"variant_id": "v1", "crew": {"Машинист крана": 1, "Стропальщик": 2, "Монтажник": 2}, "duration": {"basis": "per_unit", "days": 0.04}},
+      {"variant_id": "v2", "crew": {"Машинист крана": 1, "Стропальщик": 3, "Монтажник": 4}, "duration": {"basis": "per_unit", "days": 0.025}},
+      {"variant_id": "v3", "crew": {"Машинист крана": 2, "Стропальщик": 4, "Монтажник": 6}, "duration": {"basis": "per_unit", "days": 0.016}}
+    ]},
+    {"work_id": "OG-PIPE-WELD", "unit": "pcs", "name": "Сварка стыков трубопровода", "category": "Трубопроводы", "variants": [
+      {"variant_id": "v1", "crew": {"Сварщик": 2, "Монтажник": 1}, "duration": {"basis": "per_unit", "days": 0.5}},
+      {"variant_id": "v2", "crew": {"Сварщик": 3, "Монтажник": 2}, "duration": {"basis": "per_unit", "days": 0.3}}
+    ]},
+    {"work_id": "OG-PIPE-TEST", "unit": "m", "name": "Гидравлическое испытание трубопровода", "category": "Трубопроводы", "variants": [
+      {"variant_id": "v1", "crew": {"Монтажник": 2, "Слесарь": 1}, "duration": {"basis": "fixed", "days": 3}},
+      {"variant_id": "v2", "crew": {"Монтажник": 3, "Слесарь": 2}, "duration": {"basis": "fixed", "days": 2}}
+    ]},
+    {"work_id": "OG-PIPE-INSUL", "unit": "pcs", "name": "Изоляция стыков трубопровода", "category": "Трубопроводы", "variants": [
+      {"variant_id": "v1", "crew": {"Изолировщик": 2}, "duration": {"basis": "per_unit", "days": 0.1}}
+    ]},
+    {"work_id": "OG-FND-CONC", "unit": "m3", "name": "Устройство монолитного бетонного фундамента", "category": "Бетонные работы", "variants": [
+      {"variant_id": "v1", "crew": {"Бетонщик": 4, "Машинист крана": 1}, "duration": {"basis": "per_unit", "days": 0.15}},
+      {"variant_id": "v2", "crew": {"Бетонщик": 6, "Машинист крана": 1}, "duration": {"basis": "per_unit", "days": 0.1}}
+    ]},
+    {"work_id": "OG-FND-REBAR", "unit": "t", "name": "Армирование фундамента", "category": "Бетонные работы", "variants": [
+      {"variant_id": "v1", "crew": {"Арматурщик": 3}, "duration": {"basis": "per_unit", "days": 0.8}},
+      {"variant_id": "v2", "crew": {"Арматурщик": 5}, "duration": {"basis": "per_unit", "days": 0.5}}
+    ]},
+    {"work_id": "OG-FORMWORK", "unit": "m2", "name": "Устройство опалубки", "category": "Бетонные работы", "variants": [
+      {"variant_id": "v1", "crew": {"Плотник": 3}, "duration": {"basis": "per_unit", "days": 0.06}},
+      {"variant_id": "v2", "crew": {"Плотник": 5}, "duration": {"basis": "per_unit", "days": 0.04}}
+    ]},
+    {"work_id": "OG-TANK-ASM", "unit": "t", "name": "Монтаж вертикального стального резервуара", "category": "Резервуары", "variants": [
+      {"variant_id": "v1", "crew": {"Монтажник": 6, "Сварщик": 3, "Машинист крана": 1}, "duration": {"basis": "per_unit", "days": 1.2}},
+      {"variant_id": "v2", "crew": {"Монтажник": 10, "Сварщик": 5, "Машинист крана": 2}, "duration": {"basis": "per_unit", "days": 0.7}},
+      {"variant_id": "v3", "crew": {"Монтажник": 14, "Сварщик": 8, "Машинист крана": 2}, "duration": {"basis": "per_unit", "days": 0.5}}
+    ]},
+    {"work_id": "OG-TANK-PAINT", "unit": "m2", "name": "Антикоррозионная окраска резервуара", "category": "Резервуары", "variants": [
+      {"variant_id": "v1", "crew": {"Маляр": 3}, "duration": {"basis": "per_unit", "days": 0.02}}
+    ]},
+    {"work_id": "OG-EQ-PUMP", "unit": "pcs", "name": "Монтаж насосного агрегата", "category": "Оборудование", "variants": [
+      {"variant_id": "v1", "crew": {"Монтажник": 3, "Машинист крана": 1}, "duration": {"basis": "fixed", "days": 4}},
+      {"variant_id": "v2", "crew": {"Монтажник": 5, "Машинист крана": 1}, "duration": {"basis": "fixed", "days": 3}}
+    ]}
+  ]
+}

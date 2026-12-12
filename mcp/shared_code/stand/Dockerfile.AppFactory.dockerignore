@@ -1,0 +1,15 @@
+# Only the application and its requirements enter the build: no .git, .env, keys, UI, tests or reports.
+**
+!src/requirements.txt
+!src/**
+!docs/contracts/a2a/**
+src/ui
+src/tests
+**/node_modules
+**/__pycache__
+**/.pytest_cache
+**/*.pyc
+**/.env
+**/.env.*
+**/*.pem
+**/*.key

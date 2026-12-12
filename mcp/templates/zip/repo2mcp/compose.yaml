@@ -1,0 +1,24 @@
+services:
+  repo2mcp-wrap:
+    build: .
+    ports:
+      - "18080:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      PORT: "8080"
+      OBJECT_STORAGE_ALLOWED_ORIGINS: "http://host.docker.internal:18765"
+      ALLOW_INSECURE_OBJECT_STORAGE: "true"
+      ALLOW_INSECURE_LOOPBACK: "true"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/ping', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 60s

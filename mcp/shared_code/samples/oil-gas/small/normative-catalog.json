@@ -1,0 +1,118 @@
+{
+  "schema": "normative-catalog/v1",
+  "catalog_id": "synthetic-six",
+  "version": "1",
+  "works": [
+    {
+      "work_id": "N1",
+      "unit": "m2",
+      "name": "Prepare construction site",
+      "category": "civil",
+      "variants": [
+        {
+          "variant_id": "crew2",
+          "crew": {
+            "crew": 2
+          },
+          "duration": {
+            "basis": "per_unit",
+            "days": 0.7
+          }
+        }
+      ]
+    },
+    {
+      "work_id": "N2",
+      "unit": "m3",
+      "name": "Pour concrete foundation",
+      "category": "civil",
+      "variants": [
+        {
+          "variant_id": "crew2",
+          "crew": {
+            "crew": 2
+          },
+          "duration": {
+            "basis": "per_unit",
+            "days": 0.7
+          }
+        }
+      ]
+    },
+    {
+      "work_id": "N3",
+      "unit": "m",
+      "name": "Weld pipeline",
+      "category": "civil",
+      "variants": [
+        {
+          "variant_id": "crew2",
+          "crew": {
+            "crew": 2
+          },
+          "duration": {
+            "basis": "per_unit",
+            "days": 0.7
+          }
+        }
+      ]
+    },
+    {
+      "work_id": "N4",
+      "unit": "pcs",
+      "name": "Install pumping equipment",
+      "category": "civil",
+      "variants": [
+        {
+          "variant_id": "crew2",
+          "crew": {
+            "crew": 2
+          },
+          "duration": {
+            "basis": "per_unit",
+            "days": 0.7
+          }
+        }
+      ]
+    },
+    {
+      "work_id": "N5",
+      "unit": "m",
+      "name": "Test pipeline pressure",
+      "category": "civil",
+      "variants": [
+        {
+          "variant_id": "crew2",
+          "crew": {
+            "crew": 2
+          },
+          "duration": {
+            "basis": "per_unit",
+            "days": 0.7
+          }
+        }
+      ]
+    },
+    {
+      "work_id": "N6",
+      "unit": "pcs",
+      "name": "Commission pumping station",
+      "category": "civil",
+      "variants": [
+        {
+          "variant_id": "crew2",
+          "crew": {
+            "crew": 2
+          },
+          "duration": {
+            "basis": "per_unit",
+            "days": 0.7
+          }
+        }
+      ]
+    }
+  ],
+  "resource_names": {
+    "crew": "Shared construction crew"
+  }
+}

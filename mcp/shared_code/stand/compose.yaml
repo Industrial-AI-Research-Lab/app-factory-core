@@ -1,0 +1,175 @@
+# The stand: local stand-ins for the dependencies of the MCP services and the test client, started by stand.sh (see docs/mcp/development.md).
+# Throwaway credentials only.
+name: ${STAND_PROJECT:-AppFactory-mcp-stand}
+
+x-common: &common
+  pull_policy: never
+  restart: "no"
+  security_opt: ["no-new-privileges:true"]
+  logging: {driver: json-file, options: {max-size: 4m, max-file: "1"}}
+  labels: {AppFactory.stand: "${STAND_PROJECT:-AppFactory-mcp-stand}"}
+
+networks:
+  inside:
+    name: ${STAND_PROJECT:-AppFactory-mcp-stand}_inside
+    internal: true
+    ipam:
+      config: [{subnet: 93.184.218.0/24, gateway: 93.184.218.1}]   # looks public on purpose, see targets.toml
+    labels: {AppFactory.stand: "${STAND_PROJECT:-AppFactory-mcp-stand}"}
+
+  outside:                    # the only way out, for the LLM of the AppFactory API (profile system)
+    name: ${STAND_PROJECT:-AppFactory-mcp-stand}_outside
+    labels: {AppFactory.stand: "${STAND_PROJECT:-AppFactory-mcp-stand}"}
+
+volumes:
+  certs: {}                   # filled by `certs`, read by the S3 server, the HTTPS source and the client
+  results: {}                 # JUnit file and phase logs of the run, copied out by the launcher
+
+services:
+  certs:                      # one-off: a throwaway certificate, made in a container with no network
+    <<: *common
+    image: ${STAND_RUNNER_IMAGE:-AppFactory-tests/stand:local}
+    entrypoint: ["python", "gen_certs.py", "/certs", "93.184.218"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    volumes: ["certs:/certs"]
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.25
+    pids_limit: 32
+
+  s3:                         # S3 stand-in: the real S3 protocol over TLS
+    <<: *common
+    image: ${STAND_S3_IMAGE:-rustfs/rustfs:1.0.4}
+    environment:
+      RUSTFS_ACCESS_KEY: standadmin
+      RUSTFS_SECRET_KEY: standadmin-secret
+      RUSTFS_TLS_PATH: /certs
+      RUSTFS_CONSOLE_ENABLE: "false"
+    depends_on: {certs: {condition: service_completed_successfully}}
+    volumes: ["certs:/certs:ro"]
+    tmpfs: ["/data:size=256m,uid=10001,gid=10001", "/logs:size=16m,uid=10001,gid=10001"]
+    networks: {inside: {ipv4_address: 93.184.218.10}}
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpus: 0.5
+    pids_limit: 128
+
+  jev:                        # Jev stand-in shaped after real recorded answers (fake_jev.py)
+    <<: *common
+    image: ${STAND_PYTHON_IMAGE:-python:3.11-slim}
+    command: ["python", "/app/fake_jev.py"]
+    volumes: ["./fake_jev.py:/app/fake_jev.py:ro"]
+    read_only: true
+    cap_drop: [ALL]
+    networks: {inside: {ipv4_address: 93.184.218.14}}
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.25
+    pids_limit: 64
+
+  csv-https:                  # a CSV served over HTTPS (fake_csv_host.py)
+    <<: *common
+    image: ${STAND_PYTHON_IMAGE:-python:3.11-slim}
+    command: ["python", "/app/fake_csv_host.py"]
+    depends_on: {certs: {condition: service_completed_successfully}}
+    volumes: ["./fake_csv_host.py:/app/fake_csv_host.py:ro", "certs:/certs:ro"]
+    read_only: true
+    cap_drop: [ALL]
+    networks: {inside: {ipv4_address: 93.184.218.15}}
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.25
+    pids_limit: 64
+
+  mongo:                      # profile `system`: the database of the AppFactory API
+    <<: *common
+    profiles: [system]
+    image: ${STAND_MONGO_IMAGE:-mongo:7}
+    command: ["mongod", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER]
+    tmpfs: ["/data/db:size=512m", "/data/configdb:size=8m"]
+    networks: {inside: {ipv4_address: 93.184.218.20}}
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 0.5
+    pids_limit: 256
+
+  AppFactory:                    # profile system: the AppFactory API
+    <<: *common
+    profiles: [system]
+    image: ${STAND_AppFactory_IMAGE:-AppFactory-system/AppFactory-api:test}
+    depends_on: [mongo]
+    environment:
+      MONGODB_URI: mongodb://93.184.218.20:27017
+      MONGODB_DATABASE: synaps_stand
+      SEED_ENABLED: "true"
+      AppFactory_ROOT_EMAIL: root@example.test
+      AppFactory_ROOT_PASSWORD: stand-root-password
+      JWT_SECRET_KEY: stand-jwt-secret-not-for-anything-else
+      EXTERNAL_MCP_ENDPOINT_ALLOWLIST: 93.184.218.31,93.184.218.32
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      USE_BIFROST: "false"
+      CONTAINER_USE_ENABLED: "false"
+      DEPLOY_AGENT_PROD_ENABLED: "false"
+      DEPLOY_AGENT_LOCAL_ENABLED: "false"
+      OTEL_ENABLED: "false"
+      HUMAN_EXPERT_MODE: high
+    read_only: true
+    tmpfs: ["/tmp:rw,size=128m,uid=10001,gid=10001,mode=1777"]
+    networks:
+      inside: {ipv4_address: 93.184.218.30}
+      outside: {}
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 1
+    pids_limit: 256
+
+  runner:                     # the test client. Trusted: it holds the Docker socket to start ONE service container per scenario
+    <<: *common
+    image: ${STAND_RUNNER_IMAGE:-AppFactory-tests/stand:local}
+    depends_on: [s3, jev, csv-https]
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]   # to open the Docker socket; the services under test get no capabilities at all
+    read_only: true
+    tmpfs: ["/tmp:rw,size=256m"]
+    environment:
+      STAND_RUN_LABEL: ${STAND_PROJECT:-AppFactory-mcp-stand}
+      PYTHONPATH: /test-root:/test-root/mcp/shared_code
+      STAND_NETWORK: ${STAND_PROJECT:-AppFactory-mcp-stand}_inside
+      STAND_NET_PREFIX: 93.184.218
+      STAND_PROXY_HOST: 93.184.218.2
+      STAND_RESULTS_DIR: /out
+      STAND_IMAGE_SEMANTIC: ${STAND_IMAGE_SEMANTIC:-AppFactory-mcp/semantic:stand}
+      STAND_IMAGE_PLANNING: ${STAND_IMAGE_PLANNING:-AppFactory-mcp/planning:stand}
+      STAND_IMAGE_WORKS_CSV: ${STAND_IMAGE_WORKS_CSV:-AppFactory-mcp/works-csv:stand}
+      WORKS_CSV_MAX_CONCURRENT: ${WORKS_CSV_MAX_CONCURRENT:-2}
+      STAND_SUITE_SECONDS: ${STAND_SUITE_SECONDS:-1800}
+      SEMANTIC_CHOICE_API: ${SEMANTIC_CHOICE_API:-}
+      CHAT_API_KEY: ${CHAT_API_KEY:-}
+      CHAT_BASE_URL: ${CHAT_BASE_URL:-}
+      CHAT_MODEL: ${CHAT_MODEL:-}
+      TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}   # live Jev for system_chain.py --jev real (from mcp/shared_code/stand/.env, never in git)
+      TYPESAFE_BASE_URL: ${TYPESAFE_BASE_URL:-https://api.typesafe.ai}
+      JEV_MODEL: ${JEV_MODEL:-}
+      JEV_MIN_CONFIDENCE: ${JEV_MIN_CONFIDENCE:-}
+      JEV_OPTIONS_PER_CALL: ${JEV_OPTIONS_PER_CALL:-}
+      JEV_CONCURRENCY: ${JEV_CONCURRENCY:-}
+      AppFactory_URL: http://93.184.218.30:8000          # system_chain.py only (stand.sh --system)
+      AppFactory_ROOT_EMAIL: root@example.test
+      AppFactory_ROOT_PASSWORD: stand-root-password
+      SYSTEM_LLM_MODEL: ${SYSTEM_LLM_MODEL:-}   # empty preserves the supplied bundle's model and temperature
+      STAND_SELECT: ${STAND_SELECT:-}
+    volumes:
+      - certs:/certs:ro
+      - results:/out
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: {inside: {ipv4_address: 93.184.218.2}}
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1
+    pids_limit: 256

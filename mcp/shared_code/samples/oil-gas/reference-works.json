@@ -1,0 +1,19 @@
+{
+  "_comment": "SYNTHETIC reference list of works (what semantic mapping maps project names to). Invented for tests and threshold tuning; not real norms.",
+  "works": [
+    {"code": "OG-EXC-TRENCH", "name": "Разработка траншеи экскаватором", "category": "Земляные работы", "measurement": "m3"},
+    {"code": "OG-EXC-PIT", "name": "Разработка котлована экскаватором", "category": "Земляные работы", "measurement": "m3"},
+    {"code": "OG-BACKFILL", "name": "Обратная засыпка траншеи", "category": "Земляные работы", "measurement": "m3"},
+    {"code": "OG-PIPE-LAY", "name": "Укладка трубопровода в траншею", "category": "Трубопроводы", "measurement": "m"},
+    {"code": "OG-PIPE-WELD", "name": "Сварка стыков трубопровода", "category": "Трубопроводы", "measurement": "pcs"},
+    {"code": "OG-PIPE-TEST", "name": "Гидравлическое испытание трубопровода", "category": "Трубопроводы", "measurement": "m"},
+    {"code": "OG-PIPE-INSUL", "name": "Изоляция стыков трубопровода", "category": "Трубопроводы", "measurement": "pcs"},
+    {"code": "OG-FND-CONC", "name": "Устройство монолитного бетонного фундамента", "category": "Бетонные работы", "measurement": "m3"},
+    {"code": "OG-FND-REBAR", "name": "Армирование фундамента", "category": "Бетонные работы", "measurement": "t"},
+    {"code": "OG-FORMWORK", "name": "Устройство опалубки", "category": "Бетонные работы", "measurement": "m2"},
+    {"code": "OG-TANK-ASM", "name": "Монтаж вертикального стального резервуара", "category": "Резервуары", "measurement": "t"},
+    {"code": "OG-TANK-PAINT", "name": "Антикоррозионная окраска резервуара", "category": "Резервуары", "measurement": "m2"},
+    {"code": "OG-EQ-PUMP", "name": "Монтаж насосного агрегата", "category": "Оборудование", "measurement": "pcs"},
+    {"code": "OG-EQ-CABLE", "name": "Прокладка силового кабеля", "category": "Электромонтаж", "measurement": "m"}
+  ]
+}
